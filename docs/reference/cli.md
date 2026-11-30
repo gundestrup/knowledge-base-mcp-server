@@ -372,10 +372,12 @@ Secrets such as API keys and MCP_AUTH_TOKEN are redacted.
 `client <name>` prints a ready-to-paste MCP server entry for one client,
 built from the same effective settings. API keys are never printed; they
 appear as placeholders such as <OPENAI_API_KEY> for you to fill in.
-  claude-desktop, cursor, windsurf, cline   "mcpServers" JSON block
+  claude-desktop, cursor, windsurf, cline,  "mcpServers" JSON block
+  jetbrains
   vscode                                    "servers" JSON block, "type": "stdio"
   claude-code                               a `claude mcp add …` command line
   codex                                     [mcp_servers.knowledge-base] TOML table
+  continue                                  .continue/mcpServers/ YAML block file
 
 --format=link prints a one-click install link instead (cursor and vscode
 only): a cursor:// deeplink, or a vscode: URL and its https://vscode.dev
@@ -762,10 +764,14 @@ Usage:
   kb feedback promote --kb=<name> --query=<query> [--name=<case-name>]
                       [--k=<int>] [--mode=dense|lexical|hybrid|auto] [--gate]
                       [--fixture=<path> --yes] [--format=md|json]
+  kb feedback summary --kb=<name> [--query=<query>] [--top=<int>] [--format=md|json]
 
 Records human or agent judgments in <kb>/.index/relevance-feedback.jsonl.
 `promote` converts all rows for one query into a `kb eval` fixture case.
 Without `--fixture --yes`, promote is read-only and prints YAML to stdout.
+`summary` is read-only: it reports verdict counts, the relevant share
+(rows with verdict relevant / all rows), mean graded relevance, group counts
+and the sources most often judged irrelevant, stale or misleading.
 
 Options:
   --kb=<name>            Knowledge base under KNOWLEDGE_BASES_ROOT_DIR.
@@ -780,6 +786,8 @@ Options:
   --note=<text>          Short reviewer note stored in the ledger.
   --group=<label>        Intent/group label for diversity metrics. Repeatable.
   --limit=<int>          Max rows for list output (default 50).
+  --top=<int>            Max flagged sources in summary output
+                         (default 10).
   --name=<case-name>     Eval case name for promote.
   --k=<int>              Optional eval case K.
   --mode=<mode>          Optional eval retrieval mode.
@@ -862,8 +870,12 @@ exists errors instead of clobbering the existing shelf.
 
 Options:
   --format=md|json      Output format (default: md). `md` prints the created
-                        directory path; `json` prints an object with
-                        `knowledge_base_name`, `path`, and `created`.
+                        directory path on its first line, then a short
+                        "Next steps" block with copy-pasteable commands that
+                        name the new shelf: add a note, build the index and
+                        search it, and connect an MCP client. `json` prints
+                        only an object with `knowledge_base_name`, `path`,
+                        and `created`.
   --help, -h            Show this help.
 
 Exit codes:

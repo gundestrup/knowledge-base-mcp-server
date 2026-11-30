@@ -1913,6 +1913,7 @@ kb feedback list --kb=<name> [--query=<text>] [--limit=<int>] --format=json
 kb feedback promote --kb=<name> --query=<text> [--name=<case-name>]
                     [--k=<int>] [--mode=dense|lexical|hybrid|auto] [--gate]
                     [--fixture=<path> --yes] --format=json
+kb feedback summary --kb=<name> [--query=<text>] [--top=<int>] --format=json
 ```
 
 `add` envelope:
@@ -1921,7 +1922,8 @@ kb feedback promote --kb=<name> --query=<text> [--name=<case-name>]
 {
   "ledger_path": "/home/jean/knowledge_bases/work/.index/relevance-feedback.jsonl",
   "entry": {
-    "id": "01HVT7C0DXFG2MJC9Y4N9YEH3R",
+    "schema_version": "kb-feedback.v1",
+    "id": "3f2b8c1e-9d4a-4e6f-8a7b-2c5d1e0f9a84",
     "kb": "work",
     "created_at": "2026-05-21T09:15:00.000Z",
     "query": "rollback procedure",
@@ -1929,7 +1931,7 @@ kb feedback promote --kb=<name> --query=<text> [--name=<case-name>]
     "chunk_id": "work/runbooks/deploy.md#L42-L78",
     "verdict": "relevant",
     "relevance": 3,
-    "task_context_sha256": "0123…",
+    "task_context_hash": "0123…",
     "note": "matches step 3 in deploy.md",
     "groups": ["runbook"]
   }
@@ -1967,18 +1969,88 @@ kb feedback promote --kb=<name> --query=<text> [--name=<case-name>]
 }
 ```
 
+`summary` envelope (read-only aggregate of the ledger):
+
+```json
+{
+  "schema_version": "kb-feedback-summary.v1",
+  "kb": "work",
+  "ledger_path": "/home/jean/knowledge_bases/work/.index/relevance-feedback.jsonl",
+  "query": null,
+  "top": 10,
+  "malformed_line_count": 0,
+  "total_entries": 7,
+  "distinct_queries": 2,
+  "distinct_sources": 4,
+  "verdict_counts": { "relevant": 3, "irrelevant": 2, "stale": 1, "misleading": 1 },
+  "relevant_share": 0.4286,
+  "mean_relevance": 0.8571,
+  "group_counts": [
+    { "group": "procedure", "count": 2 },
+    { "group": "runbook", "count": 1 }
+  ],
+  "top_flagged_sources": [
+    {
+      "source": "notes/unrelated.md",
+      "flagged_count": 2,
+      "verdict_counts": { "relevant": 0, "irrelevant": 2, "stale": 0, "misleading": 0 },
+      "last_flagged_at": "2026-05-20T14:02:00.000Z"
+    },
+    {
+      "source": "runbooks/old-deploy.md",
+      "flagged_count": 2,
+      "verdict_counts": { "relevant": 1, "irrelevant": 0, "stale": 1, "misleading": 1 },
+      "last_flagged_at": "2026-05-21T09:15:00.000Z"
+    }
+  ]
+}
+```
+
 Stable fields:
 
 - Every envelope includes the ledger path; `add` returns the new `entry`.
 - `entry.verdict` is one of `relevant`, `irrelevant`, `stale`, `misleading`.
 - `entry.relevance` is `0..3`. Non-relevant verdicts default to `0`; `relevant`
   defaults to `3` unless `--relevance` overrides.
-- `entry.task_context_sha256` is present only when `--task-context` was passed;
-  the raw text is never stored.
+- `entry.schema_version` is `kb-feedback.v1` (`FEEDBACK_LEDGER_SCHEMA_VERSION`);
+  `relevance-feedback.jsonl` is only the ledger file name.
+- `entry.id` is a random UUID (`crypto.randomUUID()`) unless the programmatic
+  caller supplies one.
+- `entry.task_context_hash` is the hex SHA-256 of `--task-context` and is
+  present only when that flag was passed; the raw text is never stored.
 - `promote` is read-only without `--fixture --yes`; the preview includes the
   full `fixture_yaml` so an operator can review before writing.
 - Promote-with-write returns `case_count` (the fixture's case count after the
   append) and `created` (`true` if the fixture file did not exist).
+- `summary` never writes: it does not create `.index/` or the ledger. A missing
+  or empty ledger yields a zero summary (all counts `0`, empty arrays) and
+  exit `0`.
+- `summary` counts rows (judgments), not distinct query/source pairs: a source
+  judged twice counts twice. `--query` is an exact match on the row's query and
+  filters every count except `malformed_line_count`.
+- `summary.malformed_line_count` is the number of unparseable (torn) ledger
+  lines skipped. It covers the whole ledger even with `--query`, because a torn
+  line has no readable query. A well-formed row with an invalid schema still
+  fails the command with exit `1`.
+- `summary.verdict_counts` always has all four verdict keys.
+- `summary.relevant_share` is `verdict_counts.relevant / total_entries`, rounded
+  to 4 decimals; `null` when `total_entries` is `0`. It uses the stored verdict
+  only. Every row has a verdict: when `add` got only `--relevance`, it stored
+  `irrelevant` for `0` and `relevant` for any value above `0`. A row written with
+  `--verdict=relevant --relevance=0` counts as relevant here, although
+  `promote` (which requires `relevance > 0`) leaves it out of
+  `required_sources`.
+- `summary.mean_relevance` is the mean graded relevance (`0..3`) over all
+  counted rows, rounded to 4 decimals; `null` when there are no rows.
+- `summary.group_counts` counts rows per group label (a row with two labels
+  counts once for each; unlabelled rows are not counted), sorted by `count`
+  descending, then `group` ascending.
+- `summary.top_flagged_sources` lists sources with at least one `irrelevant`,
+  `stale`, or `misleading` row. `flagged_count` is the number of such rows;
+  `verdict_counts` covers every counted row for that source, relevant ones
+  included; `last_flagged_at` is the newest flagged row's `created_at`. Sorted by
+  `flagged_count` descending, then `source` ascending, and cut to `top`
+  (`--top`, default `10`).
 
 Stdout/stderr and exit codes:
 
@@ -1987,9 +2059,22 @@ Stdout/stderr and exit codes:
 - Exit `2` on argv errors and missing KB.
 - Exit `1` on ledger I/O or fixture-write failures.
 
-Source and test anchors: `src/cli-feedback.ts:56-140`,
-`src/cli-feedback.ts:253-326`, `src/feedback-ledger.ts`,
-`src/cli-feedback.test.ts`.
+Source and test anchors:
+
+- `src/cli-feedback.ts::FEEDBACK_HELP` and `src/cli-feedback.ts::runFeedback`
+  — help text, argument parsing and action dispatch.
+- `src/cli-feedback.ts::writeFeedbackAddResult`,
+  `src/cli-feedback.ts::writeFeedbackListResult`,
+  `src/cli-feedback.ts::writeFeedbackPromotePreview` and
+  `src/cli-feedback.ts::writeFeedbackPromoteWriteResult` — the `add`, `list`
+  and `promote` envelopes.
+- `src/cli-feedback.ts::buildFeedbackSummaryReport` and
+  `src/cli-feedback.ts::renderFeedbackSummaryMarkdown` — the `summary`
+  envelope and its Markdown rendering.
+- `src/feedback-ledger.ts::buildFeedbackEntry` — entry id, schema version,
+  defaults and task-context hash.
+- `src/feedback-ledger.ts::summarizeFeedbackEntries` — `summary` aggregation.
+- `src/cli-feedback.test.ts`, `src/feedback-ledger.test.ts`.
 
 ## `kb serve status`
 
@@ -2239,14 +2324,18 @@ Invocation:
 kb config client cursor --format=json
 kb config client claude-code --format=json --command=global
 kb config client codex --format=json
+kb config client continue --format=json
 ```
 
 Prints a ready-to-paste MCP server entry for one client, built from the
 effective configuration (`process.env` layered over the project config file,
 as `kb config show` resolves it). Supported clients: `claude-desktop`,
-`cursor`, `windsurf`, `cline` (`mcpServers` JSON), `vscode` (`servers` JSON
-with `"type": "stdio"`), `claude-code` (a `claude mcp add` command line) and
-`codex` (an `[mcp_servers.knowledge-base]` table for `~/.codex/config.toml`).
+`cursor`, `windsurf`, `cline`, `jetbrains` (`mcpServers` JSON), `vscode`
+(`servers` JSON with `"type": "stdio"`), `claude-code` (a `claude mcp add`
+command line), `codex` (an `[mcp_servers.knowledge-base]` table for
+`~/.codex/config.toml`) and `continue` (a YAML block file for
+`.continue/mcpServers/`, with `name`, `version`, `schema: v1` and one
+`mcpServers` entry).
 
 ```json
 {
@@ -2277,8 +2366,8 @@ Stable fields:
 
 - `schema_version` is `kb.config-client.v1`.
 - `client` echoes the requested client name.
-- `shape` is `mcpServers`, `servers` (VS Code), `shell` (Claude Code) or
-  `toml` (Codex CLI).
+- `shape` is `mcpServers`, `servers` (VS Code), `shell` (Claude Code),
+  `toml` (Codex CLI) or `yaml` (Continue).
 - `command_mode` is `npx` (default) or `global` (`--command=global`).
 - `config_file` is the project config file that was layered in, or `null`.
 - `active_model` is the registered model the server will embed with
@@ -2304,7 +2393,10 @@ Stable fields:
 - `snippet` is the exact paste-ready text: JSON for `mcpServers`/`servers`, a
   shell command line for `shell`, TOML for `toml` (`[mcp_servers.knowledge-base]`
   with `command` and `args`, then `[mcp_servers.knowledge-base.env]`; values are
-  TOML basic strings with backslashes, quotes and control characters escaped). With the default `--format=md`, the same
+  TOML basic strings with backslashes, quotes and control characters escaped),
+  and YAML for `yaml` (a Continue block file: `name`, `version`, `schema: v1`,
+  then an `mcpServers` list holding one `{name, command, args, env}` entry;
+  every value is a YAML string). With the default `--format=md`, the same
   text is printed inside a fenced code block.
 
 `--format=link` (for `cursor` and `vscode` only) prints install links

@@ -1,12 +1,18 @@
 # Sequence — `kb feedback` (add + promote)
 
-`kb feedback` has three actions; this diagram covers the two that mutate
-state. `list` is a trivial read of the JSONL ledger and is not diagrammed
-separately.
+`kb feedback` has four actions; this diagram covers the two that mutate
+state. `list` and `summary` are read-only passes over the JSONL ledger and
+are not diagrammed separately.
 
-The CLI entrypoint is `runFeedback` at `src/cli-feedback.ts:95-140`, which
+The CLI entrypoint is `runFeedback` (`src/cli-feedback.ts::runFeedback`), which
 dispatches to `appendFeedbackEntry` (add) or
 `buildPromotedEvalFixture` + `appendPromotedCaseToFixtureFile` (promote).
+
+The diagrams anchor each step to the function that performs it
+(`file::Symbol`), not to line numbers, so edits to the source do not
+silently stale them. The anchor checker (`npm run docs:check-anchors`) skips
+fenced blocks, so every symbol named inside the diagrams is also listed —
+and validated — under [Source anchors](#source-anchors).
 
 ## Add a judgment
 
@@ -14,21 +20,21 @@ dispatches to `appendFeedbackEntry` (add) or
 sequenceDiagram
   autonumber
   participant Op as Operator/agent
-  participant Cli as runFeedback<br/>src/cli-feedback.ts:95-140
-  participant Ledger as appendFeedbackEntry<br/>src/feedback-ledger.ts:61-67
+  participant Cli as runFeedback<br/>src/cli-feedback.ts::runFeedback
+  participant Ledger as appendFeedbackEntry<br/>src/feedback-ledger.ts::appendFeedbackEntry
   participant KbFs as resolveKnowledgeBaseDir<br/>src/kb-fs.ts
   participant FS as &lt;kb&gt;/.index/relevance-feedback.jsonl
 
   Op->>Cli: kb feedback add --kb=<name> --query=<text><br/>--source=<rel-path> [verdict flags]
-  Cli->>KbFs: resolveKnowledgeBaseDir(KB_ROOT, kb)<br/>:106
+  Cli->>KbFs: resolveKnowledgeBaseDir(KB_ROOT, kb)<br/>src/cli-feedback.ts::runFeedback
   KbFs-->>Cli: <kb> absolute path
-  Note over Cli: parseFeedbackArgs validates required fields<br/>:142-166
-  Cli->>Ledger: appendFeedbackEntry(kbDir, input)<br/>:114
-  Ledger->>Ledger: buildFeedbackEntry → ULID id,<br/>created_at, SHA-256 of task_context<br/>:97-118
+  Note over Cli: parseFeedbackArgs validates required fields<br/>src/cli-feedback.ts::parseFeedbackArgs
+  Cli->>Ledger: appendFeedbackEntry(kbDir, input)<br/>src/cli-feedback.ts::runFeedback
+  Ledger->>Ledger: buildFeedbackEntry → random UUID id,<br/>created_at, SHA-256 of task_context<br/>src/feedback-ledger.ts::buildFeedbackEntry
   Ledger->>FS: fsp.appendFile JSONL line
   FS-->>Ledger: ok
   Ledger-->>Cli: FeedbackLedgerEntry
-  Cli-->>Op: { ledger_path, entry } (JSON)<br/>:253-269<br/>exit 0
+  Cli-->>Op: { ledger_path, entry } (JSON)<br/>src/cli-feedback.ts::writeFeedbackAddResult<br/>exit 0
 ```
 
 Stable guarantees:
@@ -36,8 +42,8 @@ Stable guarantees:
 - The ledger file is append-only. If a prior process held it open with a
   pending write, the new line still appends cleanly thanks to POSIX
   `O_APPEND` semantics.
-- `task_context_sha256` is computed at `buildFeedbackEntry` time; raw task
-  context never reaches disk.
+- `task_context_hash` (the hex SHA-256 of `--task-context`) is computed at
+  `buildFeedbackEntry` time; raw task context never reaches disk.
 - `verdict` and `relevance` defaults are applied in `buildFeedbackEntry`,
   not in the CLI parser — direct programmatic callers get the same defaults
   as the CLI.
@@ -48,28 +54,29 @@ Stable guarantees:
 sequenceDiagram
   autonumber
   participant Op as Operator/agent
-  participant Cli as runFeedback<br/>src/cli-feedback.ts:95-140
-  participant Read as readFeedbackLedger<br/>src/feedback-ledger.ts:69-79
-  participant Build as buildPromotedEvalFixture<br/>:120-171
-  participant Append as appendPromotedCaseToFixtureFile<br/>:177-210
+  participant Cli as runFeedback<br/>src/cli-feedback.ts::runFeedback
+  participant Read as readFeedbackLedger<br/>src/feedback-ledger.ts::readFeedbackLedger
+  participant Build as buildPromotedEvalFixture<br/>src/feedback-ledger.ts::buildPromotedEvalFixture
+  participant Append as appendPromotedCaseToFixtureFile<br/>src/feedback-ledger.ts::appendPromotedCaseToFixtureFile
   participant FS as fixture.yml
 
   Op->>Cli: kb feedback promote --kb=<name><br/>--query=<text> [--fixture=<path> --yes]
-  Cli->>Read: readFeedbackLedger(kbDir)<br/>:127
-  Read->>Read: parse JSONL,<br/>filter by --query<br/>:81-95
+  Cli->>Read: readFeedbackLedger(kbDir)<br/>src/cli-feedback.ts::runFeedback
+  Read->>Read: parse JSONL<br/>src/feedback-ledger.ts::parseFeedbackJsonl
   Read-->>Cli: FeedbackLedgerEntry[]
-  Cli->>Build: buildPromotedEvalFixture(entries, parsed)<br/>:128
+  Cli->>Build: buildPromotedEvalFixture(entries, parsed)<br/>src/cli-feedback.ts::runFeedback
+  Build->>Build: keep rows matching --kb and --query
   Build-->>Cli: { gate, cases: [one case for the query] }
 
   alt --fixture && --yes (write mode)
-    Cli->>Append: appendPromotedCaseToFixtureFile(path, fixture)<br/>:130
+    Cli->>Append: appendPromotedCaseToFixtureFile(path, fixture)<br/>src/cli-feedback.ts::runFeedback
     Append->>Append: load existing YAML or create new
     Append->>FS: write merged YAML atomically
     Append-->>Cli: { caseCount, created }
-    Cli-->>Op: { fixture_path, wrote:true, created, case_count }<br/>:307-326<br/>exit 0
+    Cli-->>Op: { fixture_path, wrote:true, created, case_count }<br/>src/cli-feedback.ts::writeFeedbackPromoteWriteResult<br/>exit 0
   else preview (default)
-    Cli->>Cli: dumpPromotedEvalFixture(fixture)<br/>:294
-    Cli-->>Op: { wrote:false, fixture_yaml }<br/>:289-305<br/>exit 0
+    Cli->>Cli: dumpPromotedEvalFixture(fixture)<br/>src/cli-feedback.ts::writeFeedbackPromotePreview
+    Cli-->>Op: { wrote:false, fixture_yaml }<br/>src/cli-feedback.ts::writeFeedbackPromotePreview<br/>exit 0
   end
 ```
 
@@ -83,8 +90,33 @@ sequenceDiagram
   matches). Re-running promotion appends another case rather than mutating
   the previous one, so fixture history is monotonic.
 - **Idempotency boundary.** Adding the same judgment twice via `kb feedback
-  add` produces two ledger rows (different ULIDs). Operator-driven
+  add` produces two ledger rows (different random UUIDs). Operator-driven
   retraction is by hand-editing the JSONL file — there is no `remove`.
+
+## Source anchors
+
+Every symbol the diagrams reference, listed outside the fenced blocks so
+`npm run docs:check-anchors` fails if one is renamed or removed:
+
+- `src/cli-feedback.ts::runFeedback` — argument parsing, KB resolution and
+  action dispatch.
+- `src/cli-feedback.ts::parseFeedbackArgs` — required-field validation.
+- `src/cli-feedback.ts::writeFeedbackAddResult` — `add` result envelope.
+- `src/cli-feedback.ts::writeFeedbackPromotePreview` — `promote` preview
+  envelope (renders YAML via `dumpPromotedEvalFixture`).
+- `src/cli-feedback.ts::writeFeedbackPromoteWriteResult` — `promote` write
+  result envelope.
+- `src/feedback-ledger.ts::appendFeedbackEntry` — appends one JSONL row.
+- `src/feedback-ledger.ts::buildFeedbackEntry` — random UUID id
+  (`crypto.randomUUID()`), timestamp, defaults
+  and task-context hash.
+- `src/feedback-ledger.ts::readFeedbackLedger` — reads the ledger file.
+- `src/feedback-ledger.ts::parseFeedbackJsonl` — parses JSONL rows.
+- `src/feedback-ledger.ts::buildPromotedEvalFixture` — filters rows for the
+  query and builds the eval case.
+- `src/feedback-ledger.ts::dumpPromotedEvalFixture` — renders the fixture YAML.
+- `src/feedback-ledger.ts::appendPromotedCaseToFixtureFile` — merges the case
+  into the fixture file.
 
 ## Related
 
