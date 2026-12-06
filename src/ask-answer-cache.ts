@@ -7,6 +7,14 @@ import {
   KB_ASK_CACHE_DISK_MAX_BYTES,
   KB_ASK_CACHE_ENABLED,
 } from './config/cache.js';
+import {
+  DISK_SIZE_RECONCILE_INTERVAL,
+  evictOldestFilesAsync,
+  fileSizeIfPresentAsync,
+  isPlainJsonObject,
+  type DiskEntryFile,
+  type DiskWriteResult,
+} from './disk-cache-utils.js';
 import { pathExists } from './file-utils.js';
 import { logger } from './logger.js';
 
@@ -26,13 +34,6 @@ import { logger } from './logger.js';
 // ---------------------------------------------------------------------------
 
 export const ANSWER_CACHE_SCHEMA_VERSION = 'kb-answer-cache.v1';
-
-// How many writes may land between full-directory reconciliation scans. The
-// running `diskBytes` total is updated incrementally per write (bounded drift)
-// and corrected by a full rescan at most once per interval — the same
-// discipline the sibling query/rerank disk caches use (see src/query-cache.ts).
-// Kept identical so the incremental total's drift stays bounded the same way.
-const DISK_SIZE_RECONCILE_INTERVAL = 64;
 
 export type AnswerCacheStatus = 'hit' | 'miss' | 'disabled';
 export type AnswerCacheOutcome = 'hit' | 'miss' | 'not_applicable';
@@ -54,6 +55,18 @@ export interface AnswerCacheKeyInput {
   llmProfile: string;
   /** Resolved LLM endpoint. */
   llmEndpoint: string;
+  /**
+   * Issue #1346 — the model actually requested from the LLM. Two deployments
+   * sharing endpoint+profile but different `KB_LLM_MODEL` must not share
+   * answers.
+   */
+  llmModel: string;
+  /**
+   * Issue #1346 — whether outbound secret redaction was active for the call;
+   * a cached answer produced from an unredacted prompt must not be served
+   * (and reported as `redaction.enabled === false`) once redaction is on.
+   */
+  redactionEnabled: boolean;
   /** Generation temperature passed to the LLM. */
   temperature: number;
   /** System prompt content sent to the LLM. */
@@ -73,11 +86,6 @@ interface StoredAnswerRecord extends AnswerCacheRecord {
   schema_version: typeof ANSWER_CACHE_SCHEMA_VERSION;
   key: string;
   created_at: string;
-}
-
-interface DiskWriteResult {
-  previousSize: number;
-  size: number;
 }
 
 export interface AnswerCacheOptions {
@@ -124,9 +132,10 @@ export function fingerprintPackedSnippets(
 /**
  * Compute the deterministic cache key. The key is a sha256 over a canonical
  * JSON encoding of every input that can change the answer: normalized query,
- * retrieved-context fingerprint, embedding model, LLM profile + endpoint,
- * temperature, system prompt, and task context. Conservative by design — when
- * in doubt the key changes and the cache simply misses.
+ * retrieved-context fingerprint, embedding model, LLM profile + endpoint +
+ * model, outbound-redaction state, temperature, system prompt, and task
+ * context. Conservative by design — when in doubt the key changes and the
+ * cache simply misses.
  */
 export function computeAnswerCacheKey(input: AnswerCacheKeyInput): string {
   const canonical = JSON.stringify({
@@ -135,6 +144,8 @@ export function computeAnswerCacheKey(input: AnswerCacheKeyInput): string {
     embedding_model: input.embeddingModel,
     llm_profile: input.llmProfile,
     llm_endpoint: input.llmEndpoint,
+    llm_model: input.llmModel,
+    redaction_enabled: input.redactionEnabled,
     temperature: input.temperature,
     system_prompt: input.systemPrompt,
     task_context: input.taskContext?.trim() ?? null,
@@ -184,15 +195,22 @@ export class AnswerCache {
       this.outcomeCounts.miss += 1;
       return null;
     }
-    let record: StoredAnswerRecord;
+    let parsed: unknown;
     try {
-      record = JSON.parse(raw) as StoredAnswerRecord;
+      parsed = JSON.parse(raw) as unknown;
     } catch {
       await this.recordCorrupt(file);
       this.misses += 1;
       this.outcomeCounts.miss += 1;
       return null;
     }
+    if (!isPlainJsonObject(parsed)) {
+      await this.recordCorrupt(file);
+      this.misses += 1;
+      this.outcomeCounts.miss += 1;
+      return null;
+    }
+    const record = parsed as Partial<StoredAnswerRecord>;
     if (
       record.schema_version !== ANSWER_CACHE_SCHEMA_VERSION ||
       record.key !== key ||
@@ -228,7 +246,7 @@ export class AnswerCache {
       });
       // Size of any existing entry for this key (overwrite), captured under the
       // lock so the incremental delta reflects what this write replaces.
-      const previousSize = await fileSizeIfPresent(file);
+      const previousSize = await fileSizeIfPresentAsync(file);
       const stored: StoredAnswerRecord = {
         schema_version: ANSWER_CACHE_SCHEMA_VERSION,
         key,
@@ -305,14 +323,7 @@ export class AnswerCache {
     if (this.diskBytes === undefined || this.diskBytes <= this.diskMaxBytes) return;
 
     const files = await listAnswerCacheFiles(this.cacheDir());
-    let total = files.reduce((sum, file) => sum + file.size, 0);
-    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-    for (const file of files) {
-      if (total <= this.diskMaxBytes) break;
-      await fsp.unlink(file.path).catch(() => undefined);
-      total -= file.size;
-    }
-    this.diskBytes = total;
+    this.diskBytes = await evictOldestFilesAsync(files, this.diskMaxBytes);
     this.writesSinceReconcile = 0;
   }
 
@@ -338,18 +349,9 @@ export async function answerCacheDiskSizeBytes(indexPath: string = FAISS_INDEX_P
 
 export const defaultAnswerCache = new AnswerCache();
 
-async function fileSizeIfPresent(file: string): Promise<number> {
-  try {
-    return (await fsp.stat(file)).size;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 0;
-    throw err;
-  }
-}
-
 async function listAnswerCacheFiles(
   dir: string,
-): Promise<Array<{ path: string; size: number; mtimeMs: number }>> {
+): Promise<DiskEntryFile[]> {
   if (!(await pathExists(dir))) return [];
   let entries: Array<import('fs').Dirent>;
   try {

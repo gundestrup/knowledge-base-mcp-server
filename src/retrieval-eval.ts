@@ -122,30 +122,6 @@ export interface ExpectedGateVerdict {
   verification?: 'verified' | 'unverified';
 }
 
-export interface RetrievalEvalCaseInput {
-  name?: string;
-  query: string;
-  kb?: string;
-  k?: number;
-  threshold?: number;
-  mode?: SearchMode;
-  retrieval_views?: string;
-  retrievalViews?: string;
-  gate?: boolean;
-  required_sources?: string[];
-  forbidden_sources?: string[];
-  relevant_sources?: Array<string | { source?: unknown; relevance?: unknown }>;
-  judgments?: Record<string, unknown> | Array<string | { source?: unknown; relevance?: unknown }>;
-  expected_metadata?: Record<string, unknown> | Array<Record<string, unknown>>;
-  expected_gate_verdict?: string | {
-    state?: unknown;
-    provenance?: unknown;
-    verification?: unknown;
-  };
-  max_duplicate_groups?: number;
-  stale_policy?: StalePolicy | { expect?: StalePolicy };
-}
-
 export interface RetrievalEvalFixture {
   gate: boolean;
   mode?: SearchMode;
@@ -989,7 +965,18 @@ function alphaNdcgAt(
   cutoff: number,
   alpha = 0.5,
 ): number {
-  const dcg = alphaDcg(results.map((doc) => groupsForDocument(doc, judgments)), cutoff, alpha);
+  const seenJudgments = new Set<number>();
+  const groupSets = results.map((doc) => {
+    const groups = new Set<string>();
+    for (let i = 0; i < judgments.length; i += 1) {
+      if (seenJudgments.has(i)) continue;
+      if (!documentMatchesSource(doc, judgments[i].source)) continue;
+      seenJudgments.add(i);
+      for (const group of judgments[i].groups ?? []) groups.add(group);
+    }
+    return Array.from(groups);
+  });
+  const dcg = alphaDcg(groupSets, cutoff, alpha);
   const ideal = idealAlphaDcg(judgments, cutoff, alpha);
   return ideal === 0 ? 0 : dcg / ideal;
 }

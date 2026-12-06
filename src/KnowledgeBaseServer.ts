@@ -113,6 +113,7 @@ import {
   parseRelatedTarget,
 } from './related-core.js';
 import {
+  defaultCitationResolutionDeps,
   formatCitations,
   resolveCitationEntries,
   type CiteFormat,
@@ -124,10 +125,13 @@ import {
   DEFAULT_K as DEFAULT_RECOMMEND_K,
 } from './recommend-kb-core.js';
 import {
+  assertResourcePathAllowed,
+  assertResourceReadPolicy,
   listResources,
   readResource,
   registerResources,
 } from './mcp-resources.js';
+import { resolveResourceReadAccess } from './sensitivity-policy.js';
 import { registerCompletions } from './mcp-completions.js';
 import { KB_MCP_PROMPTS, registerPrompts } from './mcp-prompts.js';
 import {
@@ -136,6 +140,10 @@ import {
   type AddDocumentArgs,
   type DeleteDocumentArgs,
 } from './mcp-document-mutations.js';
+import {
+  readKbWritePolicySummary,
+  resolveEffectiveMutationPolicy,
+} from './kb-write-policy.js';
 import { withWriteLock } from './write-lock.js';
 import { logger, closeLogFile } from './logger.js';
 import { toError } from './error-utils.js';
@@ -146,6 +154,10 @@ import { ReindexTriggerWatcher } from './triggerWatcher.js';
 import { BackgroundRefreshCoordinator, type RetrieveIndexStatus } from './retrieve-refresh.js';
 import { RecursiveKbWatcher } from './recursive-fs-watch.js';
 import { KBError, type KBErrorCode } from './errors.js';
+import {
+  activeModelResolutionErrorResult,
+  mcpErrorContent,
+} from './mcp-error-content.js';
 import {
   HYBRID_RRF_C,
   fuseHybridResultsWithDiagnostics,
@@ -171,7 +183,7 @@ import {
 } from './timing-core.js';
 import {
   formatDiffIndexMarkdown,
-  resolveIndexVersionPath,
+  resolveConfinedIndexVersionPath,
   runDiffIndex,
   type DiffIndexQuery,
 } from './diff-index-core.js';
@@ -271,30 +283,6 @@ function selectScopedKbNames(
     return allKbNames.filter((name) => name === knowledgeBaseName);
   }
   return [...allKbNames];
-}
-
-function mcpErrorContent(error: Error): TextContent {
-  const code = error instanceof KBError
-    ? error.code
-    : error instanceof AskExecutionError && error.failure !== undefined
-      ? error.failure.code
-    : error instanceof RerankerConfigError
-      ? error.code
-      : 'INTERNAL';
-  const failure = error instanceof AskExecutionError ? error.failure : undefined;
-  return {
-    type: 'text',
-    text: JSON.stringify({
-      error: {
-        code,
-        message: error.message,
-        ...(failure !== undefined ? {
-          category: failure.category,
-          next_action: failure.next_action,
-        } : {}),
-      },
-    }),
-  };
 }
 
 function withGateVerdict<T extends CallToolResult>(
@@ -797,13 +785,28 @@ export class KnowledgeBaseServer {
       for (const document of documents) {
         counts.set(document.kbName, (counts.get(document.kbName) ?? 0) + 1);
       }
+      const items = await Promise.all(
+        knowledgeBases.map(async (name) => {
+          const policy = await readKbWritePolicySummary(
+            path.join(KNOWLEDGE_BASES_ROOT_DIR, name),
+          );
+          const writePolicy = policy.present
+            ? {
+                mutations: policy.mutations,
+                ...(policy.reason !== undefined ? { reason: policy.reason } : {}),
+                ...(policy.surfaces !== undefined ? { surfaces: policy.surfaces } : {}),
+              }
+            : undefined;
+          return {
+            name,
+            document_count: counts.get(name) ?? 0,
+            ...(writePolicy !== undefined ? { write_policy: writePolicy } : {}),
+          };
+        }),
+      );
       const content: TextContent = {
         type: 'text',
-        text: JSON.stringify(
-          knowledgeBases.map((name) => ({ name, document_count: counts.get(name) ?? 0 })),
-          null,
-          2,
-        ),
+        text: JSON.stringify(items, null, 2),
       };
       return { content: [content] };
     } catch (error: unknown) {
@@ -836,10 +839,7 @@ export class KnowledgeBaseServer {
         activeModelId = await resolveActiveModel();
       } catch (err) {
         if (err instanceof ActiveModelResolutionError) {
-          return {
-            content: [{ type: 'text', text: err.message }],
-            isError: true,
-          };
+          return activeModelResolutionErrorResult(err);
         }
         throw err;
       }
@@ -912,17 +912,14 @@ export class KnowledgeBaseServer {
           activeModelId = await resolveActiveModel({ explicitOverride: args.model_name });
         } catch (err) {
           if (err instanceof ActiveModelResolutionError) {
-            return {
-              content: [{ type: 'text', text: err.message }],
-              isError: true,
-            };
+            return activeModelResolutionErrorResult(err);
           }
           throw err;
         }
 
         const manager = await this.createReadOnlyManagerForModel(activeModelId);
-        const beforePath = resolveIndexVersionPath(args.before, manager.modelDir);
-        const afterPath = resolveIndexVersionPath(args.after, manager.modelDir);
+        const beforePath = resolveConfinedIndexVersionPath(args.before, manager.modelDir);
+        const afterPath = resolveConfinedIndexVersionPath(args.after, manager.modelDir);
         const report = await runDiffIndex({
           manager,
           before: beforePath,
@@ -1014,7 +1011,7 @@ export class KnowledgeBaseServer {
           activeModelId = await resolveActiveModel();
         } catch (err) {
           if (err instanceof ActiveModelResolutionError) {
-            return { content: [{ type: 'text', text: err.message }], isError: true };
+            return activeModelResolutionErrorResult(err);
           }
           throw err;
         }
@@ -1153,7 +1150,7 @@ export class KnowledgeBaseServer {
           activeModelId = await resolveActiveModel({ explicitOverride: args.model_name });
         } catch (err) {
           if (err instanceof ActiveModelResolutionError) {
-            return { content: [{ type: 'text', text: err.message }], isError: true };
+            return activeModelResolutionErrorResult(err);
           }
           throw err;
         }
@@ -1166,6 +1163,22 @@ export class KnowledgeBaseServer {
           Number.POSITIVE_INFINITY,
         );
         const decision = decideWhere(results, confidenceThreshold);
+        if (decision !== null) {
+          const policy = await readKbWritePolicySummary(
+            path.join(KNOWLEDGE_BASES_ROOT_DIR, decision.recommendedKb),
+          );
+          const effectiveMcp =
+            policy.mutations === 'invalid'
+              ? 'invalid'
+              : resolveEffectiveMutationPolicy(policy, 'mcp');
+          if (effectiveMcp !== 'allow') {
+            decision.writePolicy = {
+              mutations: effectiveMcp,
+              ...(policy.reason !== undefined ? { reason: policy.reason } : {}),
+              ...(policy.surfaces !== undefined ? { surfaces: policy.surfaces } : {}),
+            };
+          }
+        }
         const payload = buildRecommendKbPayload(decision);
         return {
           content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -1193,9 +1206,12 @@ export class KnowledgeBaseServer {
    * a malformed selector surfaces as VALIDATION; an unknown knowledge base as
    * KB_NOT_FOUND; a missing note at an otherwise valid path as a plain
    * "path not found" error (stamped INTERNAL by mcpErrorContent, since
-   * resolveKbPath throws a non-KBError there). A note with missing/invalid
-   * frontmatter is NOT an error — it returns a citation keyed from the note
-   * path, exactly as `kb cite` does.
+   * resolveKbPath throws a non-KBError there). A note with missing frontmatter
+   * is NOT an error — it returns a citation keyed from the note path, exactly
+   * as `kb cite` does — while malformed frontmatter, `kb_policy.resource_read`
+   * (`deny` / `local_only` over remote transport), dotfiles,
+   * `INGEST_EXCLUDE_PATHS`, and ingest-quarantined files fail closed with
+   * PERMISSION_DENIED to match `resources/read`.
    */
   private async handleExportCitations(args: {
     selector: string | string[];
@@ -1210,7 +1226,24 @@ export class KnowledgeBaseServer {
 
     return this.withCanonicalTool({ tool: 'export_citations' }, async () => {
       try {
-        const entries = await resolveCitationEntries(selectors);
+        const entries = await resolveCitationEntries(selectors, {
+          ...defaultCitationResolutionDeps(),
+          beforeRead: async ({ rootDir, knowledgeBase, kbRelativePath, absolutePath }) => {
+            await assertResourcePathAllowed({
+              rootDir,
+              kbName: knowledgeBase,
+              relativePath: kbRelativePath,
+              filePath: absolutePath,
+            });
+          },
+          afterRead: ({ kbRelativePath, content }) => {
+            assertResourceReadPolicy({
+              text: content,
+              relativePath: kbRelativePath,
+              access: resolveResourceReadAccess(),
+            });
+          },
+        });
         return {
           content: [{ type: 'text', text: formatCitations(entries, format) }],
         };
@@ -1252,15 +1285,20 @@ export class KnowledgeBaseServer {
     knowledgeBaseNames: readonly string[] | undefined,
   ): Promise<{ searchManager: FaissIndexManager; indexStatus: RetrieveIndexStatus | undefined }> {
     const mode = resolveRetrieveRefreshMode();
-    const refreshSync = () => withWriteLock(manager.modelDir, async () => {
-      if (knowledgeBaseNames !== undefined) {
-        for (const name of knowledgeBaseNames) {
-          await manager.updateIndex(name);
-        }
-      } else {
-        await manager.updateIndex(knowledgeBaseName);
+    const refreshSync = async () => {
+      if (this.activeWarmupPromise !== null) {
+        await this.activeWarmupPromise;
       }
-    });
+      return withWriteLock(manager.modelDir, async () => {
+        if (knowledgeBaseNames !== undefined) {
+          for (const name of knowledgeBaseNames) {
+            await manager.updateIndex(name);
+          }
+        } else {
+          await manager.updateIndex(knowledgeBaseName);
+        }
+      });
+    };
     if (mode === 'sync') {
       await refreshSync();
       return { searchManager: manager, indexStatus: undefined };
@@ -1422,7 +1460,7 @@ export class KnowledgeBaseServer {
         };
       } catch (error: unknown) {
         if (error instanceof ActiveModelResolutionError) {
-          return { content: [{ type: 'text', text: error.message }], isError: true };
+          return activeModelResolutionErrorResult(error);
         }
         const err = toError(error);
         logger.error('Error re-indexing knowledge base:', err);
@@ -1638,7 +1676,7 @@ export class KnowledgeBaseServer {
 
     try {
       const startTime = Date.now();
-      if (process.env.KB_LOG_VERBOSE === '1') {
+      if (process.env.KB_LOG_VERBOSE?.trim() === '1') {
         logger.debug(`[${startTime}] handleRetrieveKnowledge started`);
       }
 
@@ -1655,10 +1693,7 @@ export class KnowledgeBaseServer {
             status: 'error',
             totalMs: Date.now() - requestStartedAt,
           });
-          return {
-            content: [{ type: 'text', text: err.message }],
-            isError: true,
-          };
+          return activeModelResolutionErrorResult(err);
         }
         throw err;
       }
@@ -1673,7 +1708,7 @@ export class KnowledgeBaseServer {
         knowledgeBaseName,
         knowledgeBaseNames,
       );
-      if (process.env.KB_LOG_VERBOSE === '1') {
+      if (process.env.KB_LOG_VERBOSE?.trim() === '1') {
         logger.debug(`[${Date.now()}] FAISS index update completed`);
       }
       await report({ progress: 1, total: RETRIEVE_STAGES, message: 'index ready' });
@@ -1771,7 +1806,7 @@ export class KnowledgeBaseServer {
         observability: gate.observability,
       });
       canonical.gate = canonicalGateStageRecord(gate.verdict);
-      if (process.env.KB_LOG_VERBOSE === '1') {
+      if (process.env.KB_LOG_VERBOSE?.trim() === '1') {
         logger.debug(`[${Date.now()}] Similarity search completed`);
       }
       canonical.result_count = similaritySearchResults.length;
@@ -1832,7 +1867,7 @@ export class KnowledgeBaseServer {
       }
 
       const endTime = Date.now();
-      if (process.env.KB_LOG_VERBOSE === '1') {
+      if (process.env.KB_LOG_VERBOSE?.trim() === '1') {
         logger.debug(`[${endTime}] handleRetrieveKnowledge completed in ${endTime - startTime}ms`);
       }
 
@@ -2016,7 +2051,7 @@ export class KnowledgeBaseServer {
             status: 'error',
             totalMs: Date.now() - requestStartedAt,
           });
-          return { content: [{ type: 'text', text: err.message }], isError: true };
+          return activeModelResolutionErrorResult(err);
         }
         throw err;
       }
@@ -2572,6 +2607,8 @@ export class KnowledgeBaseServer {
       if (error.stack) {
         logger.error(error.stack);
       }
+    } finally {
+      this.activeWarmupPromise = null;
     }
   }
 

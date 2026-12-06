@@ -2,7 +2,8 @@ import type { FaissIndexManager, NeighborContextOptions, SimilaritySearchTiming 
 import type { SearchResultDocument } from './FaissIndexManager.js';
 import { parseRecencyFilterRange, type SimilaritySearchFilters } from './search-filters.js';
 import type { resolveActiveModel } from './model-resolution.js';
-import { resolveLlmProvider } from './config/llm-provider.js';
+import { OPENROUTER_DEFAULT_CHAT_URL, resolveLlmProvider } from './config/llm-provider.js';
+import { resolveLlmOutboundRedactionEnabled } from './outbound-redaction.js';
 import {
   FRONTMATTER_EXTRAS_WIRE_VISIBLE,
   resolveHybridRrfWeights,
@@ -14,6 +15,7 @@ import {
   redactSecrets,
   type RedactionSummary,
 } from './redaction.js';
+import { KBError } from './errors.js';
 import { formatRetrievalAsJson, type RetrievalJsonResult } from './formatter.js';
 import {
   isInjectionGuardBypassed,
@@ -75,7 +77,7 @@ import {
 import { llmCallMetrics, type LlmCallMetrics } from './metrics-recording.js';
 import {
   excludesLlmContext,
-  normalizeKbSensitivityPolicy,
+  hydrateSensitivityPoliciesFromSource,
   readLlmContextPolicy,
 } from './sensitivity-policy.js';
 import { withSpan } from './otel-trace.js';
@@ -332,12 +334,12 @@ export async function askKnowledge(
   onProgress?: AskProgressReporter,
 ): Promise<AskKnowledgeResult> {
   const query = input.query.trim();
-  if (query === '') throw new Error('ask_knowledge requires a non-empty query');
+  if (query === '') throw new KBError('VALIDATION', 'ask_knowledge requires a non-empty query');
   const k = input.k ?? 8;
-  if (!Number.isInteger(k) || k <= 0) throw new Error('ask_knowledge requires k to be a positive integer');
+  if (!Number.isInteger(k) || k <= 0) throw new KBError('VALIDATION', 'ask_knowledge requires k to be a positive integer');
   const contextBudgetTokens = input.context_budget_tokens ?? DEFAULT_ASK_CONTEXT_BUDGET_TOKENS;
   if (!Number.isInteger(contextBudgetTokens) || contextBudgetTokens < MIN_ASK_CONTEXT_BUDGET_TOKENS) {
-    throw new Error(`ask_knowledge requires context_budget_tokens >= ${MIN_ASK_CONTEXT_BUDGET_TOKENS}`);
+    throw new KBError('VALIDATION', `ask_knowledge requires context_budget_tokens >= ${MIN_ASK_CONTEXT_BUDGET_TOKENS}`);
   }
   const kbs = input.knowledge_base_names !== undefined && input.knowledge_base_names.length > 0
     ? input.knowledge_base_names
@@ -345,7 +347,13 @@ export async function askKnowledge(
   // Issue #974 — validate the recency bounds up front so a malformed `since`/
   // `until` fails with a clean message before any retrieval work (mirrors
   // retrieve_knowledge's early parseRecencyFilterRange guard).
-  parseRecencyFilterRange({ since: input.since, until: input.until });
+  // Issue #1347 — parseRecencyFilterRange throws plain Errors; surface them as
+  // VALIDATION like the retrieve_knowledge wrapper does.
+  try {
+    parseRecencyFilterRange({ since: input.since, until: input.until });
+  } catch (err) {
+    throw new KBError('VALIDATION', (err as Error).message, err);
+  }
   const filters = resolveAskFilters(input);
   const neighborContext = resolveAskNeighborContext(input);
   // Neighbor expansion needs the FAISS docstore: dense and hybrid support it,
@@ -357,7 +365,8 @@ export async function askKnowledge(
       ? resolveAutoSearchMode(query).mode
       : requestedMode;
     if (effectiveMode !== 'dense' && effectiveMode !== 'hybrid') {
-      throw new Error(
+      throw new KBError(
+        'VALIDATION',
         'neighbor context expansion is only supported with dense or hybrid ask_knowledge ' +
           `(effective search_mode was "${effectiveMode}"; set search_mode="dense" or "hybrid")`,
       );
@@ -775,11 +784,21 @@ export async function answerWithEvidence(
   // trades freshness for speed.
   const answerCache = deps.answerCache ?? defaultAnswerCache;
   const llmMetrics = deps.llmMetrics ?? llmCallMetrics;
+  // Issue #1346 — the model and the outbound-redaction flag both change what
+  // the LLM sees, so they fold into the cache key. Resolve them before the
+  // key is computed (redaction was previously resolved inside the miss path).
+  // Pass the resolved endpoint so a remote --endpoint flag or profile URL
+  // counts as remote egress even without KB_LLM_PROVIDER=openrouter (#1348) —
+  // the cache key and the actual scrubbing then agree.
+  const llmRequestedModel = resolveLlmProvider().model ?? 'local-model';
+  const redactionEnabled = resolveOutboundRedactionEnabled(process.env, target.profile.endpoint);
   const answerCacheKey = computeAnswerCacheKey({
     query: args.question,
     embeddingModel: activeModelId,
     llmProfile: target.profile.name,
     llmEndpoint: target.profile.endpoint,
+    llmModel: llmRequestedModel,
+    redactionEnabled,
     temperature: ASK_TEMPERATURE,
     systemPrompt: ASK_SYSTEM_PROMPT,
     taskContext: args.taskContext,
@@ -812,15 +831,15 @@ export async function answerWithEvidence(
     // it crosses the trust boundary to the LLM endpoint. The flag defaults ON for
     // remote providers and leaves the local path untouched unless explicitly
     // requested (see resolveOutboundRedactionEnabled). Only a count is recorded —
-    // never the secret text.
-    const redactionEnabled = resolveOutboundRedactionEnabled();
+    // never the secret text. `redactionEnabled` is resolved above the cache-key
+    // computation so the flag folds into the key (#1346).
     const outbound = redactOutboundMessages(
       buildAskMessages(args.question, packedContext.included, args.taskContext),
       redactionEnabled,
     );
     outboundSummary = outbound.summary;
     if (timing) timing.outbound_redactions = outbound.summary.total;
-    if (outbound.summary.enabled) {
+    if (outbound.summary.total > 0) {
       logger.info(
         `kb ask: redacted ${outbound.summary.total} outbound secret(s) before LLM send`,
         JSON.stringify({ by_type: outbound.summary.by_type }),
@@ -843,6 +862,9 @@ export async function answerWithEvidence(
         return deps.callChatCompletion({
           endpoint: target.profile.endpoint,
           operation: 'ask',
+          // Issue #1346 — the requested model is forwarded explicitly so the
+          // answer-cache key and the actual request cannot drift apart.
+          model: llmRequestedModel,
           messages: outbound.messages,
           temperature: ASK_TEMPERATURE,
           // #889 — bound the non-streaming ask-generation call. On the streaming
@@ -957,28 +979,23 @@ export function resolveAskLlmTimeoutMs(
   return Math.min(value, MAX_ASK_LLM_TIMEOUT_MS);
 }
 
-const ASK_REDACT_OUTBOUND_ENV = 'KB_ASK_REDACT_OUTBOUND';
-const REDACT_TRUTHY_VALUES = new Set(['on', 'true', '1', 'yes']);
-const REDACT_FALSY_VALUES = new Set(['off', 'false', '0', 'no']);
-
 /**
  * Decide whether the assembled ask prompt is scrubbed before it leaves the
  * machine (#650). `KB_ASK_REDACT_OUTBOUND` is a tri-state: when explicitly set
  * it wins for every provider (so a local-Ollama user can opt in, or a remote
- * user can opt out), and when unset it defaults ON for remote providers and OFF
+ * user can opt out), and when unset it defaults ON for remote egress and OFF
  * for local — i.e. the local path is never altered unless explicitly requested.
- * Provider remoteness is resolved via {@link resolveLlmProvider}
- * (src/config/llm-provider.ts).
+ * Issue #1348 — egress counts as remote when the provider resolves remote
+ * (OpenRouter) OR when the resolved endpoint is a non-loopback http(s) URL, so
+ * arbitrary remote `--endpoint`/`KB_LLM_ENDPOINT` targets are scrubbed too.
+ * The shared logic lives in {@link resolveLlmOutboundRedactionEnabled}
+ * (src/outbound-redaction.ts).
  */
 export function resolveOutboundRedactionEnabled(
   env: NodeJS.ProcessEnv = process.env,
+  endpoint?: string,
 ): boolean {
-  const raw = env[ASK_REDACT_OUTBOUND_ENV]?.trim().toLowerCase();
-  if (raw !== undefined && raw !== '') {
-    if (REDACT_TRUTHY_VALUES.has(raw)) return true;
-    if (REDACT_FALSY_VALUES.has(raw)) return false;
-  }
-  return resolveLlmProvider(env).remote;
+  return resolveLlmOutboundRedactionEnabled(env, endpoint ?? env.KB_LLM_ENDPOINT);
 }
 
 interface OutboundMessages {
@@ -1008,83 +1025,6 @@ export function redactOutboundMessages(
   return {
     messages: redacted,
     summary: combineRedactionSummaries(true, ...summaries),
-  };
-}
-
-async function hydrateSensitivityPoliciesFromSource(
-  results: SearchResultDocument[],
-): Promise<SearchResultDocument[]> {
-  const policyBySource = new Map<string, Promise<Awaited<ReturnType<typeof readLlmContextPolicy>>>>();
-
-  return Promise.all(results.map(async (result) => {
-    const metadata = result.metadata as Record<string, unknown>;
-    const source = metadata.source;
-    if (typeof source !== 'string' || source.trim().length === 0) {
-      // Without a current source file the indexed policy cannot be verified.
-      // Preserve the retrieval result, but mark it ineligible for every LLM
-      // prompt rather than treating missing provenance as public content.
-      return markLlmContextExcluded(result, metadata);
-    }
-
-    let sourcePolicyPromise = policyBySource.get(source);
-    if (sourcePolicyPromise === undefined) {
-      sourcePolicyPromise = readLlmContextPolicy(source);
-      policyBySource.set(source, sourcePolicyPromise);
-    }
-    const sourcePolicy = await sourcePolicyPromise;
-
-    if (!sourcePolicy.readable || !sourcePolicy.valid) {
-      return markLlmContextExcluded(result, metadata);
-    }
-
-    const frontmatter = metadata.frontmatter;
-    const frontmatterObject =
-      frontmatter && typeof frontmatter === 'object' && !Array.isArray(frontmatter)
-        ? frontmatter as Record<string, unknown>
-        : {};
-    if (sourcePolicy.policy === undefined && !Object.prototype.hasOwnProperty.call(frontmatterObject, 'kb_policy')) {
-      return result;
-    }
-    const hydratedFrontmatter = { ...frontmatterObject };
-    if (sourcePolicy.policy === undefined) {
-      delete hydratedFrontmatter.kb_policy;
-    } else {
-      hydratedFrontmatter.kb_policy = sourcePolicy.policy;
-    }
-    return {
-      ...result,
-      metadata: {
-        ...metadata,
-        frontmatter: {
-          ...hydratedFrontmatter,
-        },
-      },
-    };
-  }));
-}
-
-function markLlmContextExcluded(
-  result: SearchResultDocument,
-  metadata: Record<string, unknown>,
-): SearchResultDocument {
-  const frontmatter = metadata.frontmatter;
-  const frontmatterObject =
-    frontmatter && typeof frontmatter === 'object' && !Array.isArray(frontmatter)
-      ? frontmatter as Record<string, unknown>
-      : {};
-  const existingPolicy = normalizeKbSensitivityPolicy(frontmatterObject.kb_policy) ?? {};
-  return {
-    ...result,
-    metadata: {
-      ...metadata,
-      frontmatter: {
-        ...frontmatterObject,
-        kb_policy: {
-          ...existingPolicy,
-          no_llm_context: true,
-        },
-      },
-    },
   };
 }
 
@@ -1131,6 +1071,15 @@ async function resolveLlmTarget(args: Pick<AskExecutionArgs, 'endpoint' | 'llmPr
   }
   const configured = await resolveProfile(args.llmProfile);
   if (configured) return { profile: configured, source: 'profile' };
+  // Issue #1346 — an OpenRouter provider without any configured endpoint must
+  // default to the hosted API, not the local-research-agent URL (which the
+  // env-resolved Bearer key would otherwise be sent to).
+  if (resolveLlmProvider().provider === 'openrouter') {
+    return {
+      profile: await createExternalProfile('openrouter', OPENROUTER_DEFAULT_CHAT_URL),
+      source: 'default',
+    };
+  }
   return {
     profile: await createExternalProfile(
       'local-research-agent',
@@ -1191,7 +1140,13 @@ export function packAskContext(
       return;
     }
 
-    const fullSnippet = buildAskSnippet(result, index + 1, result.content);
+    // Issue #1347 — neighbor chunks arrive nested under `context_chunks`, not
+    // as extra results. Render them inside the snippet so their text reaches
+    // the prompt, honor each chunk's no_llm_context policy, and let the same
+    // token-budget check decide whether they fit. When the budget forces the
+    // truncated path below, neighbors are the first thing sacrificed in favor
+    // of the primary matched content.
+    const fullSnippet = buildAskSnippet(result, index + 1, result.content + renderAskContextChunks(result));
     const fullTokens = estimateTokens(fullSnippet);
     const separatorTokens = included.length === 0 ? 0 : estimateTokens(ASK_SNIPPET_SEPARATOR);
     const remaining = Math.max(0, budgetTokens - estimatedTokens - separatorTokens);
@@ -1267,6 +1222,25 @@ export function packAskContext(
 
 function buildAskSnippet(result: RetrievalJsonResult, index: number, content: string): string {
   return `Snippet ${index}\nScore: ${result.score ?? 'n/a'}\nMetadata: ${JSON.stringify(result.metadata)}\nContent:\n${content}`;
+}
+
+// Issue #1347 — render a result's `context_chunks` (the neighbor window
+// expandWithNeighborContext attached) as labeled sections after the primary
+// content. Chunks whose own frontmatter carries no_llm_context are skipped —
+// top-level sensitivity hydration never descends into context chunks, so the
+// packer must enforce the policy itself or policy-blocked text would leak
+// into the prompt.
+function renderAskContextChunks(result: RetrievalJsonResult): string {
+  const chunks = (result.context_chunks ?? []).filter(
+    (chunk) => !excludesLlmContext(chunk.metadata),
+  );
+  if (chunks.length === 0) return '';
+  return chunks
+    .map(
+      (chunk) =>
+        `\n\nAdjacent chunk (${chunk.direction}, distance ${chunk.distance}):\n${chunk.content}`,
+    )
+    .join('');
 }
 
 function inferAskAbstentionReason(

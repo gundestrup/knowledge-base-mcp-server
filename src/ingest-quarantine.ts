@@ -3,6 +3,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import { classifyKbSearchError, type SearchFailureCategory } from './search-errors-core.js';
 import { toError } from './error-utils.js';
+import { writeFileAtomicDurable } from './file-utils.js';
 import { assertNoTraversal } from './kb-fs.js';
 import { IngestSecretDetectedError } from './secret-scanner.js';
 import { withSidecarLock } from './write-lock.js';
@@ -262,6 +263,7 @@ export async function forceRetryIngestQuarantineEntry(
     for (const record of matched) {
       record.next_retry_at = now.toISOString();
       record.dead_lettered_at = null;
+      record.retry_count = 0;
     }
     return matched[0] === undefined ? null : { ...matched[0] };
   });
@@ -498,28 +500,30 @@ async function writeManifestUnlocked(kbPath: string, records: IngestQuarantineRe
     return;
   }
   await fsp.mkdir(path.dirname(manifestPath), { recursive: true });
-  const tmpPath = `${manifestPath}.${process.pid}.tmp`;
   const body = records.map((record) => JSON.stringify(record)).join('\n') + '\n';
-  await fsp.writeFile(tmpPath, body, 'utf-8');
-  await fsp.rename(tmpPath, manifestPath);
+  await writeFileAtomicDurable(manifestPath, body);
 }
 
-function isManifestRecord(value: Partial<IngestQuarantineRecord>): value is IngestQuarantineRecord {
+function isManifestRecord(value: unknown): value is IngestQuarantineRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Partial<IngestQuarantineRecord>;
   return (
-    value.schema_version === INGEST_QUARANTINE_SCHEMA_VERSION &&
-    typeof value.relative_path === 'string' &&
-    (value.model_id === undefined || (typeof value.model_id === 'string' && value.model_id.length > 0)) &&
-    (typeof value.source_sha256 === 'string' || value.source_sha256 === null) &&
-    typeof value.error_category === 'string' &&
-    typeof value.error_code === 'string' &&
-    typeof value.error_fingerprint === 'string' &&
-    typeof value.first_seen_at === 'string' &&
-    typeof value.last_attempted_at === 'string' &&
-    typeof value.retry_count === 'number' &&
-    typeof value.next_retry_at === 'string' &&
-    typeof value.ack === 'boolean' &&
-    (typeof value.dead_lettered_at === 'string' || value.dead_lettered_at === null) &&
-    typeof value.message === 'string'
+    candidate.schema_version === INGEST_QUARANTINE_SCHEMA_VERSION &&
+    typeof candidate.relative_path === 'string' &&
+    (candidate.model_id === undefined || (typeof candidate.model_id === 'string' && candidate.model_id.length > 0)) &&
+    (typeof candidate.source_sha256 === 'string' || candidate.source_sha256 === null) &&
+    typeof candidate.error_category === 'string' &&
+    typeof candidate.error_code === 'string' &&
+    typeof candidate.error_fingerprint === 'string' &&
+    typeof candidate.first_seen_at === 'string' &&
+    typeof candidate.last_attempted_at === 'string' &&
+    typeof candidate.retry_count === 'number' &&
+    typeof candidate.next_retry_at === 'string' &&
+    typeof candidate.ack === 'boolean' &&
+    (typeof candidate.dead_lettered_at === 'string' || candidate.dead_lettered_at === null) &&
+    typeof candidate.message === 'string'
   );
 }
 

@@ -3,6 +3,8 @@ import * as path from 'path';
 import { FaissIndexManager } from './FaissIndexManager.js';
 import { resolveActiveModel } from './model-resolution.js';
 import { createFileAtomically } from './file-mutation.js';
+import { assertKbWritePolicyAllowsShelf } from './kb-write-policy.js';
+import { KBError } from './errors.js';
 import {
   auditEnabled,
   recordMutation,
@@ -200,7 +202,7 @@ export async function runAsk(rest: string[], deps: RunAskDeps = defaultRunAskDep
         coreDeps: toRunAskCoreDeps(deps),
         env: process.env,
         ...(seedQuestion !== undefined ? { seedQuestion } : {}),
-        saveTranscript: (input) => persistAskTranscript(deps, input),
+        saveTranscript: (input) => persistAskTranscript(deps, input, args.k),
       });
     }
     // Non-TTY (piped/redirected) input cannot drive a REPL — fall back to a
@@ -211,6 +213,33 @@ export async function runAsk(rest: string[], deps: RunAskDeps = defaultRunAskDep
   if (args.question === null || args.question.trim() === '') {
     const failure = classifyKbAskError(new Error('missing <question> (or use --stdin)'), 'argument');
     return reportAskFailure(args.format, failure);
+  }
+
+  // Fail fast on KB write policy before retrieval / LLM generation when
+  // --save-transcript is requested. Re-checked atomically at write time.
+  if (args.saveTranscript) {
+    let kbDir: string | null = null;
+    try {
+      kbDir = await resolveKnowledgeBaseDir(deps.knowledgeBasesRootDir, args.kb!);
+    } catch (err) {
+      // Allow tests with mocked createTranscriptNote (or non-existent KB root)
+      // to proceed to the transcript step; only policy errors short-circuit here.
+      if (err instanceof KBError && err.code !== 'KB_NOT_FOUND') {
+        const failure = classifyKbAskError(err, 'transcript');
+        return reportAskFailure(args.format, failure);
+      }
+    }
+    if (kbDir !== null) {
+      try {
+        await assertKbWritePolicyAllowsShelf(kbDir, {
+          surface: 'cli',
+          operation: 'create',
+        });
+      } catch (err) {
+        const failure = classifyKbAskError(err, 'transcript');
+        return reportAskFailure(args.format, failure);
+      }
+    }
   }
 
   let result: AskKnowledgeResult;
@@ -256,70 +285,23 @@ export async function runAsk(rest: string[], deps: RunAskDeps = defaultRunAskDep
   let savedTranscript: SavedTranscriptInfo | null = null;
   if (args.saveTranscript) {
     const title = args.title ?? defaultAskTranscriptTitle(args.question);
-    const content = buildAskTranscriptMarkdown({
-      title,
-      createdAt: new Date().toISOString(),
-      question: args.question,
-      answer: result.answer,
-      citations: result.citations,
-      llm: result.llm,
-      retrieval: result.retrieval,
-      ...(result.timing ? { timing: result.timing } : {}),
-    });
-    const auditing = auditEnabled();
-    let relativePath = '';
-    let writePerformed = false;
-    let writeError: Error | undefined;
     try {
-      relativePath = await deps.createTranscriptNote(
-        deps.knowledgeBasesRootDir,
-        args.kb!,
-        title,
-        content,
-      );
-      writePerformed = true;
-    } catch (err) {
-      writeError = err as Error;
-    }
-    const refreshStatus: RefreshStatus = null;
-    if (auditing) {
-      const afterDocPath = writePerformed
-        ? await safeResolveKbPath(deps.knowledgeBasesRootDir, args.kb!, relativePath)
-        : null;
-      const afterHash = afterDocPath !== null
-        ? await sha256OfFileOrNull(afterDocPath)
-        : null;
-      await recordMutation({
-        surface: 'cli.kb-ask',
-        operation: 'ask-transcript',
+      const saved = await persistAskTranscript(deps, {
+        result,
+        question: args.question,
         kb: args.kb!,
-        relative_path: writePerformed ? relativePath : null,
-        before_sha256: null,
-        after_sha256: afterHash,
-        write_performed: writePerformed,
-        refresh_requested: false,
-        refresh_status: refreshStatus,
-        decision_flags: {
-          citation_count: result.citations.length,
-          llm_profile: result.llm.profile,
-          llm_mode: result.llm.mode,
-          llm_source: result.llm.source,
-          retrieval_model: result.retrieval.embedding_model,
-          k: args.k,
-        },
-        error: writeError?.message,
-      });
-    }
-    if (writeError !== undefined) {
-      const failure = classifyKbAskError(writeError, 'transcript');
+        title,
+      }, args.k);
+      savedTranscript = {
+        saved: true,
+        knowledge_base: saved.kb,
+        path: saved.path,
+        title,
+      };
+    } catch (err) {
+      const failure = classifyKbAskError(err, 'transcript');
       return reportAskFailure(args.format, failure);
     }
-    savedTranscript = {
-      saved: true,
-      knowledge_base: args.kb!,
-      path: relativePath,
-      title,
-    };
   }
 
   if (args.format === 'json') {
@@ -391,13 +373,14 @@ function toAskBaseArgs(args: AskArgs): AskExecutionArgs {
 }
 
 /**
- * Persist a REPL exchange as a transcript note, reusing the one-shot transcript
- * markdown + atomic-write plumbing so interactive and one-shot saves never
- * diverge. (#649)
+ * Persist an ask exchange as a transcript note and record it in the mutation
+ * audit log when `KB_MUTATION_AUDIT_LOG` is configured, so interactive `/save`
+ * and one-shot `--save-transcript` share one audited write path. (#649, #1355)
  */
 async function persistAskTranscript(
   deps: RunAskDeps,
   input: SaveTranscriptInput,
+  k: number,
 ): Promise<SaveTranscriptResult> {
   const title = input.title ?? defaultAskTranscriptTitle(input.question);
   const content = buildAskTranscriptMarkdown({
@@ -410,13 +393,54 @@ async function persistAskTranscript(
     retrieval: input.result.retrieval,
     ...(input.result.timing ? { timing: input.result.timing } : {}),
   });
-  const path = await deps.createTranscriptNote(
-    deps.knowledgeBasesRootDir,
-    input.kb,
-    title,
-    content,
-  );
-  return { kb: input.kb, path };
+  const auditing = auditEnabled();
+  let relativePath = '';
+  let writePerformed = false;
+  let writeError: Error | undefined;
+  try {
+    relativePath = await deps.createTranscriptNote(
+      deps.knowledgeBasesRootDir,
+      input.kb,
+      title,
+      content,
+    );
+    writePerformed = true;
+  } catch (err) {
+    writeError = err as Error;
+  }
+  const refreshStatus: RefreshStatus = null;
+  if (auditing) {
+    const afterDocPath = writePerformed
+      ? await safeResolveKbPath(deps.knowledgeBasesRootDir, input.kb, relativePath)
+      : null;
+    const afterHash = afterDocPath !== null
+      ? await sha256OfFileOrNull(afterDocPath)
+      : null;
+    await recordMutation({
+      surface: 'cli.kb-ask',
+      operation: 'ask-transcript',
+      kb: input.kb,
+      relative_path: writePerformed ? relativePath : null,
+      before_sha256: null,
+      after_sha256: afterHash,
+      write_performed: writePerformed,
+      refresh_requested: false,
+      refresh_status: refreshStatus,
+      decision_flags: {
+        citation_count: input.result.citations.length,
+        llm_profile: input.result.llm.profile,
+        llm_mode: input.result.llm.mode,
+        llm_source: input.result.llm.source,
+        retrieval_model: input.result.retrieval.embedding_model,
+        k,
+      },
+      error: writeError?.message,
+    });
+  }
+  if (writeError !== undefined) {
+    throw writeError;
+  }
+  return { kb: input.kb, path: relativePath };
 }
 
 export function parseAskArgs(rest: string[]): AskArgs {
@@ -464,7 +488,7 @@ export function parseAskArgs(rest: string[]): AskArgs {
     if (raw.startsWith('--title=')) { out.title = raw.slice('--title='.length); continue; }
     if (raw === '--title') {
       const next = args[i + 1];
-      if (next === undefined) throw new Error('--title requires a value');
+      if (next === undefined || next.startsWith('--')) throw new Error('--title requires a value');
       out.title = next;
       i++;
       continue;
@@ -581,7 +605,11 @@ export async function createAskTranscriptNote(
   const documentPath = await resolveKbPath(rootDir, kbName, relativePath, { mustExist: false });
   const kbDir = await resolveKnowledgeBaseDir(rootDir, kbName);
   try {
-    await createFileAtomically(documentPath, content, { kbDir });
+    await createFileAtomically(documentPath, content, {
+      kbDir,
+      surface: 'cli',
+      operation: 'create',
+    });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
       throw new Error(`refusing to overwrite existing transcript: ${relativePath}`);

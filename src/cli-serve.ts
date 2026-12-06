@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import * as fsp from 'node:fs/promises';
 import { runList } from './cli-list.js';
 import { createRunSearchDeps, runSearch, type RunSearchDeps } from './cli-search.js';
-import { captureProcessOutput, extractVerbosity, type Verbosity } from './cli-shared.js';
+import { captureProcessOutput, extractVerbosity, parseNonNegativeIntFlag, type Verbosity } from './cli-shared.js';
 import { EXIT } from './cli-exit-codes.js';
 import { createRunStatsDeps, runStats, type RunStatsDeps } from './cli-stats.js';
 import {
@@ -31,6 +31,8 @@ import { readBuildInfo, type BuildInfo } from './build-info.js';
 import {
   DaemonAdmissionGate,
   DAEMON_RETRY_AFTER_SECONDS,
+  DRAIN_FORCE_EXIT_GRACE_MS,
+  MAX_DAEMON_DRAIN_TIMEOUT_MS,
   resolveDaemonAdmissionConfig,
   resolveDaemonDrainTimeoutMs,
   type DaemonAdmissionConfig,
@@ -52,7 +54,7 @@ import { LexicalIndexCache } from './lexical-index-cache.js';
 import type { LexicalIndex } from './lexical-index.js';
 import { KNOWLEDGE_BASES_ROOT_DIR } from './config/paths.js';
 import { resolveActiveModel } from './model-resolution.js';
-import { modelDir, resolveFaissIndexBinaryPath } from './model-storage-layout.js';
+import { resolveFaissIndexBinaryPath } from './model-storage-layout.js';
 import { listKnowledgeBases } from './kb-fs.js';
 import { logger } from './logger.js';
 
@@ -85,7 +87,8 @@ Options:
   --host=<host>             Loopback host to bind (default: 127.0.0.1).
   --port=<port>             TCP port to bind (default: 17799; 0 for tests).
   --socket=<path>           Unix-domain socket to bind instead of TCP.
-  --idle-timeout-ms=<ms>    Stop after this much idle time (default: 300000).
+  --idle-timeout-ms=<ms>    Stop after this much idle time (default: 300000;
+                            0 disables; max: 2147483647).
   --warm                    Pre-warm the active model, FAISS index, and
                             lexical indexes before the daemon reports ready.
   --json                    \`kb serve status\`: emit the daemon health JSON;
@@ -209,6 +212,13 @@ export interface ResidentDaemon {
   admission: DaemonAdmissionGate;
 }
 
+/**
+ * Upper bound (ms) for `--idle-timeout-ms` / `idleTimeoutMs` (#1366). Node's
+ * `setTimeout` stores the delay in a signed 32-bit integer, so any value above
+ * `2^31 - 1` (~24.8 days) overflows and fires after 1ms instead.
+ */
+export const MAX_IDLE_TIMEOUT_MS = 2_147_483_647;
+
 const DEFAULT_SERVE_ARGS: ServeArgs = {
   host: '127.0.0.1',
   port: 17799,
@@ -316,9 +326,6 @@ export async function runServe(rest: string[]): Promise<number> {
   return EXIT.OK;
 }
 
-/** Grace beyond the drain budget for `server.close()` before force-exit. */
-const DRAIN_FORCE_EXIT_GRACE_MS = 1000;
-
 /**
  * Graceful shutdown for the resident daemon (issue #735):
  *   1. close the admission gate so NEW requests are refused (503),
@@ -353,9 +360,10 @@ function waitForInFlightDrain(
   timeoutMs: number,
 ): Promise<boolean> {
   if (admission.inFlight === 0) return Promise.resolve(true);
-  if (timeoutMs <= 0) return Promise.resolve(false);
+  if (Number.isNaN(timeoutMs) || timeoutMs <= 0) return Promise.resolve(false);
+  const boundedTimeoutMs = Math.min(timeoutMs, MAX_DAEMON_DRAIN_TIMEOUT_MS);
   return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => resolve(false), timeoutMs);
+    const timer = setTimeout(() => resolve(false), boundedTimeoutMs);
     timer.unref();
     void admission.whenIdle().then(() => {
       clearTimeout(timer);
@@ -697,6 +705,7 @@ export async function startDaemonServer(
   };
   if (parsed.socketPath === null) assertLoopbackHost(parsed.host);
   else assertDaemonSocketPath(parsed.socketPath);
+  assertValidIdleTimeoutMs(parsed.idleTimeoutMs);
   const handlers = options.handlers ?? createDaemonCommandHandlers();
   let prewarmHealth: DaemonPrewarmHealth = {
     enabled: parsed.warm,
@@ -750,7 +759,13 @@ export async function startDaemonServer(
     // unauthenticated `/health` and `/metrics` probes that monitoring setups
     // scrape continuously are deliberately NOT treated as activity, so they can
     // no longer postpone the `--idle-timeout-ms` reclaim indefinitely.
-    void handleRequest(req, res, handlers, metricsHandler, buildHealth, admission, resetIdleTimer);
+    void handleRequest(req, res, handlers, metricsHandler, buildHealth, admission, resetIdleTimer).catch((err: unknown) => {
+      const error = err instanceof Error ? err : new Error(String(err));
+      logger.error(`kb serve: unhandled request error: ${error.message}`);
+      if (!res.headersSent) {
+        writeJson(res, 500, { error: 'internal_error' });
+      }
+    });
   });
 
   // Issue #1029 — bound slow/abusive clients at the socket layer before the
@@ -841,8 +856,8 @@ export function parseServeArgs(rest: string[]): ServeArgs {
       continue;
     }
     if (raw.startsWith('--port=')) {
-      const port = Number(raw.slice('--port='.length));
-      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      const port = parseNonNegativeIntFlag(raw.slice('--port='.length));
+      if (!Number.isInteger(port) || port > 65535) {
         throw new Error(`invalid --port: ${raw}`);
       }
       out.port = port;
@@ -855,9 +870,11 @@ export function parseServeArgs(rest: string[]): ServeArgs {
       continue;
     }
     if (raw.startsWith('--idle-timeout-ms=')) {
-      const idleTimeoutMs = Number(raw.slice('--idle-timeout-ms='.length));
-      if (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs < 0) {
-        throw new Error(`invalid --idle-timeout-ms: ${raw}`);
+      const idleTimeoutMs = parseNonNegativeIntFlag(raw.slice('--idle-timeout-ms='.length));
+      if (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs > MAX_IDLE_TIMEOUT_MS) {
+        throw new Error(
+          `invalid --idle-timeout-ms: ${raw} (expected integer 0..${MAX_IDLE_TIMEOUT_MS})`,
+        );
       }
       out.idleTimeoutMs = idleTimeoutMs;
       continue;
@@ -1046,8 +1063,6 @@ export function createDaemonCommandHandlers(options: DaemonCommandHandlerOptions
 }
 
 async function readCurrentDenseIndexMetadata(modelId: string): Promise<DenseIndexMetadata> {
-  const activeVersionMetadata = await readActiveVersionIndexMetadata(modelId);
-  if (activeVersionMetadata !== null) return activeVersionMetadata;
   const indexPath = await resolveFaissIndexBinaryPath(modelId);
   if (indexPath === null) return { path: null, mtimeMs: 0, size: 0 };
   try {
@@ -1058,32 +1073,6 @@ async function readCurrentDenseIndexMetadata(modelId: string): Promise<DenseInde
     if (code === 'ENOENT' || code === 'ENOTDIR') return { path: null, mtimeMs: 0, size: 0 };
     throw err;
   }
-}
-
-async function readActiveVersionIndexMetadata(modelId: string): Promise<DenseIndexMetadata | null> {
-  const symlinkPath = path.join(modelDir(modelId), 'index');
-  let resolvedDir: string;
-  try {
-    const st = await fsp.lstat(symlinkPath);
-    if (!st.isSymbolicLink()) return null;
-    resolvedDir = await fsp.realpath(symlinkPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
-    throw err;
-  }
-
-  for (const filename of ['faiss.index', 'hnsw.index']) {
-    const indexPath = path.join(resolvedDir, filename);
-    try {
-      const stat = await fsp.stat(indexPath);
-      return { path: indexPath, mtimeMs: stat.mtimeMs, size: stat.size };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
-    }
-  }
-  return null;
 }
 
 function sameDenseIndexMetadata(a: DenseIndexMetadata, b: DenseIndexMetadata): boolean {
@@ -1144,7 +1133,13 @@ async function handleRequest(
   admission: DaemonAdmissionGate,
   resetIdleTimer: () => void,
 ): Promise<void> {
-  const url = new URL(req.url ?? '/', 'http://placeholder'); // NOSONAR typescript:S5332 — parse-only base, never fetched
+  let url: URL;
+  try {
+    url = new URL(req.url ?? '/', 'http://placeholder'); // NOSONAR typescript:S5332 — parse-only base, never fetched
+  } catch {
+    writeJson(res, 400, { error: 'invalid_url' });
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/health') {
     // Issue #1124 — health probes are NOT client work: do not re-arm the idle
     // timer, or a `kb serve status` cron / autostart health loop would keep the
@@ -1385,4 +1380,12 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 function assertLoopbackHost(host: string): void {
   if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return;
   throw new Error(`refusing to bind non-loopback host: ${host}`);
+}
+
+function assertValidIdleTimeoutMs(idleTimeoutMs: number): void {
+  if (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > MAX_IDLE_TIMEOUT_MS) {
+    throw new Error(
+      `invalid idleTimeoutMs: ${idleTimeoutMs} (expected integer 0..${MAX_IDLE_TIMEOUT_MS})`,
+    );
+  }
 }

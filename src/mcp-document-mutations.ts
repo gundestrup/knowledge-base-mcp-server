@@ -7,7 +7,12 @@ import type { FaissIndexManager } from './FaissIndexManager.js';
 import { auditEnabled, recordMutation, sha256OfFileOrNull } from './audit-log.js';
 import { toError } from './error-utils.js';
 import { KBError, type KBErrorCode } from './errors.js';
+import {
+  activeModelResolutionErrorResult,
+  mcpErrorContent,
+} from './mcp-error-content.js';
 import { resolveKbPath, resolveKnowledgeBaseDir } from './kb-fs.js';
+import { KNOWN_INDEX_LEDGER_FILES } from './index-ledger-files.js';
 import { assertKbWritePolicyAllowsMutation } from './kb-write-policy.js';
 import { logger } from './logger.js';
 import { withWriteLock } from './write-lock.js';
@@ -61,19 +66,6 @@ export interface DeleteDocumentArgs {
   path: string;
 }
 
-function mcpErrorContent(error: Error): TextContent {
-  const code: KBErrorCode = error instanceof KBError ? error.code : 'INTERNAL';
-  return {
-    type: 'text',
-    text: JSON.stringify({
-      error: {
-        code,
-        message: error.message,
-      },
-    }),
-  };
-}
-
 function addDocumentRollbackErrorContent(error: AddDocumentRollbackError): TextContent {
   const code: KBErrorCode = error.originalError instanceof KBError
     ? error.originalError.code
@@ -93,6 +85,24 @@ function addDocumentRollbackErrorContent(error: AddDocumentRollbackError): TextC
 function isMissingPathError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function isDirectoryPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EISDIR' || code === 'ERR_FS_EISDIR';
+}
+
+function isTopLevelIndexLedgerCollision(relativePath: string): boolean {
+  if (path.dirname(relativePath) !== '.') {
+    return false;
+  }
+  const baseLower = path.basename(relativePath).toLowerCase();
+  for (const ledger of KNOWN_INDEX_LEDGER_FILES) {
+    if (ledger.toLowerCase() === baseLower) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function snapshotDocumentForRollback(documentPath: string): Promise<AddDocumentSnapshot> {
@@ -287,7 +297,17 @@ export async function handleAddDocument(
           knowledgeBasesRootDir,
           args.knowledge_base_name,
         );
-        await assertKbWritePolicyAllowsMutation(kbDir, documentPath);
+        let documentExists = false;
+        try {
+          await fsp.access(documentPath);
+          documentExists = true;
+        } catch (accessErr: unknown) {
+          if (!isMissingPathError(accessErr)) throw accessErr;
+        }
+        await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
+          surface: 'mcp',
+          operation: documentExists ? 'rewrite' : 'create',
+        });
         const existingDirs = await collectExistingAncestorDirs(path.dirname(documentPath), kbDir);
         const snapshot = await snapshotDocumentForRollback(documentPath);
         await fsp.mkdir(path.dirname(documentPath), { recursive: true });
@@ -324,7 +344,7 @@ export async function handleAddDocument(
     } catch (error: unknown) {
       if (error instanceof ActiveModelResolutionError) {
         await auditOnExit(error);
-        return { content: [{ type: 'text', text: error.message }], isError: true };
+        return activeModelResolutionErrorResult(error);
       }
       if (error instanceof AddDocumentRollbackError) {
         logger.error('Error adding document:', error);
@@ -396,16 +416,39 @@ export async function handleDeleteDocument(
         if (auditing) {
           beforeHash = await sha256OfFileOrNull(documentPath);
         }
-        await assertKbWritePolicyAllowsMutation(kbDir, documentPath);
+        await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
+          surface: 'mcp',
+          operation: 'delete',
+        });
         const relativePath = path.relative(kbDir, documentPath);
-        sidecarPath = path.join(
-          kbDir,
-          '.index',
-          path.dirname(relativePath),
-          path.basename(relativePath),
-        );
-        await fsp.rm(documentPath);
-        await fsp.rm(sidecarPath, { force: true });
+        sidecarPath = isTopLevelIndexLedgerCollision(relativePath)
+          ? ''
+          : path.join(
+            kbDir,
+            '.index',
+            path.dirname(relativePath),
+            path.basename(relativePath),
+          );
+        try {
+          await fsp.rm(documentPath);
+        } catch (rmError: unknown) {
+          if (isMissingPathError(rmError)) {
+            throw new KBError(
+              'VALIDATION',
+              `Document not found in knowledge base "${args.knowledge_base_name}": ${JSON.stringify(args.path)}`,
+            );
+          }
+          if (isDirectoryPathError(rmError)) {
+            throw new KBError(
+              'VALIDATION',
+              `Path is a directory, not a document in knowledge base "${args.knowledge_base_name}": ${JSON.stringify(args.path)}`,
+            );
+          }
+          throw rmError;
+        }
+        if (sidecarPath !== '') {
+          await fsp.rm(sidecarPath, { force: true });
+        }
         writePerformed = true;
       });
 
@@ -417,7 +460,7 @@ export async function handleDeleteDocument(
             knowledge_base_name: args.knowledge_base_name,
             path: args.path,
             absolute_path: documentPath,
-            sidecar_path: sidecarPath,
+            sidecar_path: sidecarPath === '' ? null : sidecarPath,
             deleted: true,
             faiss_orphan_vectors: 'Orphan vectors may persist until a full reindex_knowledge_base rebuild.',
           }, null, 2),
@@ -426,7 +469,7 @@ export async function handleDeleteDocument(
     } catch (error: unknown) {
       if (error instanceof ActiveModelResolutionError) {
         await auditOnExit(error);
-        return { content: [{ type: 'text', text: error.message }], isError: true };
+        return activeModelResolutionErrorResult(error);
       }
       const err = toError(error);
       logger.error('Error deleting document:', err);

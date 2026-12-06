@@ -864,9 +864,10 @@ The shelf is left empty — no index is built and no files are added — so the
 first write behaves exactly as it would for any existing KB (least surprise).
 
 The name is validated with the same rules the read and write surfaces use to
-address a KB: it must not be empty, start with ".", contain a path separator
-(`/` or `\`), or be an absolute path. Re-running with a name that already
-exists errors instead of clobbering the existing shelf.
+address a KB: it must be 1-64 characters matching `^[a-z0-9][a-z0-9._-]*$`
+(lowercase letters, digits, `.`, `_`, or `-`, starting with a lowercase letter
+or digit). Re-running with a name that already exists errors instead of
+clobbering the existing shelf.
 
 Options:
   --format=md|json      Output format (default: md). `md` prints the created
@@ -936,8 +937,9 @@ does not touch the FAISS index.
 
 Options:
   --describe, -v        Append a one-line description sourced from each
-                        KB's README.md. With `--format=json`, adds a
-                        `description` field to each entry.
+                        KB's README.md and surface non-default write policies
+                        from `.kb-policy.json`. With `--format=json`, adds
+                        `description` (and `write_policy` when present).
   --format=md|json      Output format (default: md). `md` is plain text;
                         `json` is a stable shape suitable for agent shells.
   --help, -h            Show this help.
@@ -1835,7 +1837,8 @@ Options:
   --host=<host>             Loopback host to bind (default: 127.0.0.1).
   --port=<port>             TCP port to bind (default: 17799; 0 for tests).
   --socket=<path>           Unix-domain socket to bind instead of TCP.
-  --idle-timeout-ms=<ms>    Stop after this much idle time (default: 300000).
+  --idle-timeout-ms=<ms>    Stop after this much idle time (default: 300000;
+                            0 disables; max: 2147483647).
   --warm                    Pre-warm the active model, FAISS index, and
                             lexical indexes before the daemon reports ready.
   --json                    `kb serve status`: emit the daemon health JSON;
@@ -2133,7 +2136,7 @@ kb where — recommend the best KB and file for a topic (read-only)
 
 Usage:
   kb where --topic=<query> [--threshold=<float>] [--k=<int>]
-           [--format=md|json] [--model=<id>]
+           [--writable-only] [--format=md|json] [--model=<id>]
 
 Runs a similarity search across all KBs, picks the KB with the
 highest-scoring hit, and recommends the single best existing file inside
@@ -2150,6 +2153,8 @@ Options:
                         BELOW this distance are "high confidence existing
                         target"; above it, recommend creating a new note.
   --k=<int>             Top-K results to consider when grouping.
+  --writable-only       Skip shelves whose `.kb-policy.json` denies CLI writes
+                        (or is invalid) when selecting the recommendation.
   --format=md|json      Output format (default: md). `json` is suitable
                         for agent shells.
   --model=<id>          Override the active model for this call (RFC 013).

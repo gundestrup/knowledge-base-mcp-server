@@ -2,11 +2,14 @@ import { describe, expect, it } from '@jest/globals';
 
 import { CONFIG_SCHEMA, isRegisteredConfigName, parseDotEnvText, showConfigEnv, validateConfigEnv } from './schema.js';
 import {
+  DAEMON_DRAIN_TIMEOUT_ENV,
   DAEMON_MAX_CONCURRENCY_ENV,
   DAEMON_QUEUE_MAX_ENV,
+  DEFAULT_DAEMON_DRAIN_TIMEOUT_MS,
   DEFAULT_DAEMON_MAX_CONCURRENCY,
   DEFAULT_DAEMON_QUEUE_MAX,
   MAX_DAEMON_CONCURRENCY,
+  MAX_DAEMON_DRAIN_TIMEOUT_MS,
   MAX_DAEMON_QUEUE_MAX,
 } from '../daemon-admission.js';
 
@@ -284,7 +287,7 @@ describe('config schema validation (FR-OBS-470)', () => {
       }),
       expect.objectContaining({
         name: 'KB_CONTEXTUAL_MAX_TOKENS',
-        value: '150',
+        value: '500',
         source: 'default',
         redacted: false,
       }),
@@ -502,9 +505,16 @@ describe('daemon concurrency knobs (#881)', () => {
   });
 
   it('keeps schema defaults and bounds in sync with the daemon-admission constants', () => {
+    const drainSpec = CONFIG_SCHEMA.find((spec) => spec.name === DAEMON_DRAIN_TIMEOUT_ENV);
     const maxSpec = CONFIG_SCHEMA.find((spec) => spec.name === DAEMON_MAX_CONCURRENCY_ENV);
     const queueSpec = CONFIG_SCHEMA.find((spec) => spec.name === DAEMON_QUEUE_MAX_ENV);
 
+    expect(drainSpec).toEqual(expect.objectContaining({
+      kind: 'duration',
+      default: String(DEFAULT_DAEMON_DRAIN_TIMEOUT_MS),
+      min: 0,
+      max: MAX_DAEMON_DRAIN_TIMEOUT_MS,
+    }));
     expect(maxSpec).toEqual(expect.objectContaining({
       default: String(DEFAULT_DAEMON_MAX_CONCURRENCY),
       min: 1,
@@ -515,6 +525,48 @@ describe('daemon concurrency knobs (#881)', () => {
       min: 0,
       max: MAX_DAEMON_QUEUE_MAX,
     }));
+  });
+
+  it('bounds KB_DAEMON_DRAIN_TIMEOUT_MS to MAX_DAEMON_DRAIN_TIMEOUT_MS (#1368)', () => {
+    const okZero = validateConfigEnv({ [DAEMON_DRAIN_TIMEOUT_ENV]: '0' });
+    expect(okZero.status).toBe('ok');
+    expect(okZero.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: DAEMON_DRAIN_TIMEOUT_ENV, status: 'ok', value: '0' }),
+    ]));
+
+    const okMax = validateConfigEnv({
+      [DAEMON_DRAIN_TIMEOUT_ENV]: String(MAX_DAEMON_DRAIN_TIMEOUT_MS),
+    });
+    expect(okMax.status).toBe('ok');
+    expect(okMax.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name: DAEMON_DRAIN_TIMEOUT_ENV,
+        status: 'ok',
+        value: String(MAX_DAEMON_DRAIN_TIMEOUT_MS),
+      }),
+    ]));
+
+    const tooHigh = validateConfigEnv({
+      [DAEMON_DRAIN_TIMEOUT_ENV]: String(MAX_DAEMON_DRAIN_TIMEOUT_MS + 1),
+    });
+    expect(tooHigh.status).toBe('error');
+    expect(tooHigh.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name: DAEMON_DRAIN_TIMEOUT_ENV,
+        status: 'error',
+        message: expect.stringContaining(`<= ${MAX_DAEMON_DRAIN_TIMEOUT_MS}`),
+      }),
+    ]));
+
+    const negative = validateConfigEnv({ [DAEMON_DRAIN_TIMEOUT_ENV]: '-1' });
+    expect(negative.status).toBe('error');
+    expect(negative.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name: DAEMON_DRAIN_TIMEOUT_ENV,
+        status: 'error',
+        message: expect.stringContaining('>= 0'),
+      }),
+    ]));
   });
 
   it('surfaces the daemon concurrency knobs in config show output', () => {
@@ -611,6 +663,112 @@ describe('EXTRACTION_TEXT_CACHE_DIR (#1285)', () => {
     const report = validateConfigEnv({ EXTRACTION_TEXT_CACHE_DIR: '/var/cache/kb-text' });
     expect(report.findings).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: 'EXTRACTION_TEXT_CACHE_DIR', status: 'ok', kind: 'path' }),
+    ]));
+  });
+});
+
+describe('CONFIG_SCHEMA alignment & bounds (#1352)', () => {
+  it.each([
+    'KB_EMBED_TIMEOUT_MS',
+    'KB_READY_TIMEOUT_MS',
+    'KB_GATE_LLM_TIMEOUT_MS',
+  ])('enforces the 32-bit setTimeout ceiling on %s', (name) => {
+    const overflow = validateConfigEnv({ [name]: '2147483648' });
+    expect(overflow.status).toBe('error');
+    expect(overflow.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name,
+        status: 'error',
+        message: expect.stringContaining('<= 2147483647'),
+      }),
+    ]));
+
+    const atCeiling = validateConfigEnv({ [name]: '2147483647' });
+    expect(atCeiling.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name, status: 'ok', value: '2147483647' }),
+    ]));
+  });
+
+  it('aligns FRONTMATTER_EXTRAS_WIRE_VISIBLE and KB_LOG_VERBOSE with runtime booleans', () => {
+    const valid = validateConfigEnv({
+      FRONTMATTER_EXTRAS_WIRE_VISIBLE: 'true',
+      KB_LOG_VERBOSE: '1',
+    });
+    expect(valid.status).toBe('ok');
+
+    const invalid = validateConfigEnv({
+      FRONTMATTER_EXTRAS_WIRE_VISIBLE: 'on',
+      KB_LOG_VERBOSE: 'true',
+    });
+    expect(invalid.status).toBe('error');
+    expect(invalid.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'FRONTMATTER_EXTRAS_WIRE_VISIBLE', status: 'error' }),
+      expect.objectContaining({ name: 'KB_LOG_VERBOSE', status: 'error' }),
+    ]));
+
+    const shown = new Map(showConfigEnv({}).entries.map((entry) => [entry.name, entry]));
+    expect(shown.get('KB_LOG_VERBOSE')).toEqual(expect.objectContaining({ value: '0', source: 'default' }));
+  });
+
+  it('rejects KB_HNSW_EF_CONSTRUCTION < KB_HNSW_M as a dependency error', () => {
+    const explicit = validateConfigEnv({
+      KB_HNSW_M: '64',
+      KB_HNSW_EF_CONSTRUCTION: '32',
+    });
+    expect(explicit.status).toBe('error');
+    expect(explicit.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name: 'KB_HNSW_EF_CONSTRUCTION',
+        status: 'error',
+        kind: 'dependency',
+        message: expect.stringContaining('KB_HNSW_EF_CONSTRUCTION must be >= KB_HNSW_M'),
+      }),
+    ]));
+
+    const vsDefaultM = validateConfigEnv({ KB_HNSW_EF_CONSTRUCTION: '16' });
+    expect(vsDefaultM.status).toBe('error');
+    expect(vsDefaultM.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name: 'KB_HNSW_EF_CONSTRUCTION',
+        status: 'error',
+        kind: 'dependency',
+      }),
+    ]));
+
+    const equalBoundary = validateConfigEnv({
+      KB_HNSW_M: '64',
+      KB_HNSW_EF_CONSTRUCTION: '64',
+    });
+    expect(equalBoundary.status).toBe('ok');
+  });
+
+  it('warns on empty path variables that have no default while keeping defaulted paths ok', () => {
+    const report = validateConfigEnv({
+      LOG_FILE: '',
+      KB_DAEMON_SOCKET: '   ',
+      KNOWLEDGE_BASES_ROOT_DIR: '',
+      EXTRACTION_TEXT_CACHE_DIR: '',
+    });
+    expect(report.status).toBe('warn');
+    expect(report.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'LOG_FILE', status: 'warn', message: 'empty path' }),
+      expect.objectContaining({ name: 'KB_DAEMON_SOCKET', status: 'warn', message: 'empty path' }),
+      expect.objectContaining({ name: 'KNOWLEDGE_BASES_ROOT_DIR', status: 'ok', message: 'empty; default applies' }),
+      expect.objectContaining({ name: 'EXTRACTION_TEXT_CACHE_DIR', status: 'ok', message: 'empty; default applies' }),
+    ]));
+  });
+
+  it('rejects wildcard * inside CSV MCP_ALLOWED_ORIGINS', () => {
+    const report = validateConfigEnv({
+      MCP_ALLOWED_ORIGINS: 'https://app.example.com, *',
+    });
+    expect(report.status).toBe('error');
+    expect(report.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name: 'MCP_ALLOWED_ORIGINS',
+        status: 'error',
+        message: expect.stringContaining('*'),
+      }),
     ]));
   });
 });

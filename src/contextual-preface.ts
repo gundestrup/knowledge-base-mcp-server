@@ -48,7 +48,12 @@ import { resolveChunkSize } from './config/indexing.js';
 import { FAISS_INDEX_PATH } from './config/paths.js';
 import { resolveLlmProvider } from './config/llm-provider.js';
 import { KBError } from './errors.js';
+import { writeFileAtomicDurable } from './file-utils.js';
 import { callChatCompletion, LlmClientError } from './llm-client.js';
+import {
+  redactOutboundLlmMessages,
+  resolveLlmOutboundRedactionEnabled,
+} from './outbound-redaction.js';
 import { logger } from './logger.js';
 import { llmCallMetrics, type LlmCallMetrics } from './metrics-recording.js';
 import { retrievalViewText } from './retrieval-views.js';
@@ -713,16 +718,9 @@ async function persistSidecar(
   await withSidecarLock(async () => {
     const dir = path.dirname(sidecarPath);
     await fsp.mkdir(dir, { recursive: true });
-    const tmpPath = `${sidecarPath}.tmp`;
     try {
-      await fsp.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
-      await fsp.rename(tmpPath, sidecarPath);
+      await writeFileAtomicDurable(sidecarPath, JSON.stringify(payload, null, 2));
     } catch (err) {
-      try {
-        await fsp.unlink(tmpPath);
-      } catch {
-        // best-effort cleanup
-      }
       throw new KBError(
         'INTERNAL',
         `failed to persist contextual-preface sidecar at ${sidecarPath}: ${(err as Error).message}`,
@@ -901,10 +899,16 @@ async function callPrefaceLlm(args: {
   const result = await callChatCompletion({
     endpoint: args.endpoint,
     operation: 'preface',
-    messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: userMessage },
-    ],
+    // Issue #1348 — preface prompts carry document/chunk text; scrub secrets
+    // before they cross the trust boundary whenever the endpoint is remote
+    // (or KB_ASK_REDACT_OUTBOUND explicitly asks for it).
+    messages: redactOutboundLlmMessages(
+      [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: userMessage },
+      ],
+      resolveLlmOutboundRedactionEnabled(process.env, args.endpoint),
+    ),
     temperature: 0.2,
     timeoutMs: CONTEXTUAL_LLM_TIMEOUT_MS,
     retry: {
@@ -982,6 +986,19 @@ function classifyLlmError(err: unknown): ContextualErrorCode {
   const message = err.message.toLowerCase();
   if (message.includes('refusal') || REFUSAL_PREFIXES.some((p) => message.includes(p))) {
     return 'llm_refusal';
+  }
+  // Provider-quota signals (HTTP 429 / rate-limit / quota-exceeded) must be
+  // checked before the generic 'http 4' malformed branch — 'http 429' would
+  // otherwise match it. Saturation is retryable-in-minutes once in-flight
+  // calls drain, not a malformed response.
+  if (
+    (err instanceof LlmClientError && err.status === 429) ||
+    message.includes('http 429') ||
+    message.includes('too many requests') ||
+    message.includes('rate limit') ||
+    message.includes('quota')
+  ) {
+    return 'llm_throttled';
   }
   if (
     message.includes('failed sanity checks') ||

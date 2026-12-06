@@ -342,6 +342,38 @@ describe('KnowledgeBaseServer handlers', () => {
     // needed to prove the { name, document_count } object shape.
   });
 
+  it('handleListKnowledgeBases with include_counts=true surfaces write_policy when .kb-policy.json is present', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-server-counts-policy-'));
+    await fsp.mkdir(path.join(tempDir, 'locked'));
+    await fsp.writeFile(
+      path.join(tempDir, 'locked', '.kb-policy.json'),
+      JSON.stringify({ mutations: 'deny', reason: 'managed externally' }),
+      'utf-8',
+    );
+    await fsp.mkdir(path.join(tempDir, 'open'));
+
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = tempDir;
+    process.env.FAISS_INDEX_PATH = path.join(tempDir, '.faiss');
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
+    process.env.HUGGINGFACE_API_KEY = 'test-key';
+
+    const server = await freshServer();
+    const result = await server['handleListKnowledgeBases']({ include_counts: true });
+
+    expect(result.isError).toBeUndefined();
+    const parsed = JSON.parse(result.content[0].text) as Array<Record<string, unknown>>;
+    const byName = new Map(parsed.map((entry) => [entry.name as string, entry]));
+    expect(byName.get('locked')).toEqual({
+      name: 'locked',
+      document_count: 0,
+      write_policy: { mutations: 'deny', reason: 'managed externally' },
+    });
+    expect(byName.get('open')).toEqual({
+      name: 'open',
+      document_count: 0,
+    });
+  });
+
   // --- handleListModels (RFC 013 M3 §4.5) ----------------------------------
 
   it('handleListModels returns registered models with active marker', async () => {
@@ -832,6 +864,29 @@ describe('KnowledgeBaseServer handlers', () => {
       knowledge_base_name: 'alpha',
       knowledge_base_names: ['alpha'],
     });
+
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text).error.code).toBe('VALIDATION');
+  });
+
+  // Issue #1347 — ask_knowledge client-validation errors must map to
+  // VALIDATION like retrieve_knowledge's do, not INTERNAL. Each row is an
+  // input askKnowledge rejects before any retrieval work happens.
+  it.each<[string, Record<string, unknown>]>([
+    ['empty query', { query: '' }],
+    ['whitespace-only query', { query: '   ' }],
+    ['non-positive k', { query: 'q', k: 0 }],
+    ['non-integer k', { query: 'q', k: 1.5 }],
+    ['context_budget_tokens below minimum', { query: 'q', context_budget_tokens: 1 }],
+    ['unparseable since', { query: 'q', since: 'not-a-date' }],
+    ['since after until', { query: 'q', since: '2030-01-01', until: '2020-01-01' }],
+    ['lexical search_mode with context_window', { query: 'q', search_mode: 'lexical', context_window: 1 }],
+  ])('handleAskKnowledge maps client validation errors to VALIDATION — %s (#1347)', async (_label, args) => {
+    const tempDir = await setRetrieveEnv();
+    await seedKbs(tempDir, ['alpha']);
+
+    const server = await freshServer();
+    const result = await server['handleAskKnowledge'](args);
 
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text).error.code).toBe('VALIDATION');
@@ -2444,6 +2499,34 @@ describe('KnowledgeBaseServer handlers', () => {
     expect(result.content[0].text).not.toContain('kb remember');
   });
 
+  it('handleRecommendKnowledgeBase attaches write_policy when the recommended shelf denies MCP writes', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-server-recommend-policy-'));
+    await fsp.mkdir(path.join(tempDir, 'locked'), { recursive: true });
+    await fsp.writeFile(
+      path.join(tempDir, 'locked', '.kb-policy.json'),
+      JSON.stringify({ mutations: 'allow', surfaces: { mcp: 'deny' }, reason: 'CLI-only shelf' }),
+      'utf-8',
+    );
+    await setRetrieveEnv();
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = tempDir;
+    similaritySearchMock.mockResolvedValue([
+      { pageContent: 'a', metadata: { knowledgeBase: 'locked', relativePath: 'locked/a.md' }, score: 0.30 },
+    ]);
+
+    const server = await freshServer();
+    const result = await server['handleRecommendKnowledgeBase']({ topic: 'locked topic' });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      schema_version: 'kb.recommend.v1',
+      recommended_kb: 'locked',
+      write_policy: {
+        mutations: 'deny',
+        reason: 'CLI-only shelf',
+        surfaces: { mcp: 'deny' },
+      },
+    });
+  });
+
   it('handleRecommendKnowledgeBase withholds the existing_target (confident=false) when the closest file is above the threshold', async () => {
     await setRetrieveEnv();
     similaritySearchMock.mockResolvedValue([
@@ -2705,6 +2788,149 @@ describe('KnowledgeBaseServer handlers', () => {
 
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text as string).error.code).toBe('VALIDATION');
+  });
+
+  it('handleExportCitations enforces kb_policy.resource_read (deny, local_only on remote, malformed YAML)', async () => {
+    const tempDir = await setRetrieveEnv();
+    const kbDir = path.join(tempDir, 'research');
+    await fsp.mkdir(kbDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(kbDir, 'deny.md'),
+      ['---', 'title: Secret Deny Title', 'kb_policy:', '  resource_read: deny', '---', '# body'].join('\n'),
+    );
+    await fsp.writeFile(
+      path.join(kbDir, 'local-only.md'),
+      ['---', 'title: Local Only Title', 'kb_policy:', '  resource_read: local_only', '---', '# body'].join('\n'),
+    );
+    await fsp.writeFile(
+      path.join(kbDir, 'malformed.md'),
+      ['---', 'title: [unterminated', 'kb_policy:', '  resource_read: deny', '---', '# body'].join('\n'),
+    );
+
+    const prevTransport = process.env.MCP_TRANSPORT;
+    try {
+      delete process.env.MCP_TRANSPORT;
+      const localServer = await freshServer();
+
+      const denied = await localServer['handleExportCitations']({ selector: 'research/deny.md' });
+      expect(denied.isError).toBe(true);
+      const deniedErr = JSON.parse(denied.content[0].text as string).error;
+      expect(deniedErr.code).toBe('PERMISSION_DENIED');
+      expect(deniedErr.message).toContain('kb_policy.resource_read');
+      expect(deniedErr.message).not.toContain('Secret Deny Title');
+
+      const malformed = await localServer['handleExportCitations']({ selector: 'research/malformed.md' });
+      expect(malformed.isError).toBe(true);
+      expect(JSON.parse(malformed.content[0].text as string).error.code).toBe('PERMISSION_DENIED');
+
+      // local_only is permitted on local stdio transport
+      const localAllowed = await localServer['handleExportCitations']({ selector: 'research/local-only.md' });
+      expect(localAllowed.isError).toBeFalsy();
+      expect(localAllowed.content[0].text).toContain('Local Only Title');
+
+      // local_only is denied on remote HTTP/SSE transports
+      process.env.MCP_TRANSPORT = 'http';
+      const remoteServer = await freshServer();
+      const remoteBlocked = await remoteServer['handleExportCitations']({ selector: 'research/local-only.md' });
+      expect(remoteBlocked.isError).toBe(true);
+      const remoteErr = JSON.parse(remoteBlocked.content[0].text as string).error;
+      expect(remoteErr.code).toBe('PERMISSION_DENIED');
+      expect(remoteErr.message).toContain('local_only');
+      expect(remoteErr.message).not.toContain('Local Only Title');
+    } finally {
+      if (prevTransport === undefined) {
+        delete process.env.MCP_TRANSPORT;
+      } else {
+        process.env.MCP_TRANSPORT = prevTransport;
+      }
+    }
+  });
+
+  it('handleExportCitations enforces ingest quarantine, dotfiles, and INGEST_EXCLUDE_PATHS', async () => {
+    const tempDir = await setRetrieveEnv();
+    const kbDir = path.join(tempDir, 'research');
+    await fsp.mkdir(path.join(kbDir, 'drafts'), { recursive: true });
+    await fsp.mkdir(path.join(kbDir, '.hidden'), { recursive: true });
+    await fsp.writeFile(
+      path.join(kbDir, 'quarantined.md'),
+      ['---', 'title: Quarantined Secret', '---', 'body'].join('\n'),
+    );
+    await fsp.writeFile(
+      path.join(kbDir, 'drafts', 'wip.md'),
+      ['---', 'title: Excluded Draft', '---', 'body'].join('\n'),
+    );
+    await fsp.writeFile(
+      path.join(kbDir, '.hidden', 'secret.md'),
+      ['---', 'title: Hidden Dotfile', '---', 'body'].join('\n'),
+    );
+    await fsp.writeFile(path.join(kbDir, '.kb-policy.json'), '{"mutations":"allow"}\n');
+    if (process.platform !== 'win32') {
+      await fsp.symlink(path.join(kbDir, 'quarantined.md'), path.join(kbDir, 'alias-q.md'));
+      await fsp.symlink(path.join(kbDir, '.hidden', 'secret.md'), path.join(kbDir, 'alias-dot.md'));
+    }
+
+    const { recordIngestFailure } = await import('./ingest-quarantine.js');
+    await recordIngestFailure({
+      kbPath: kbDir,
+      relativePath: 'quarantined.md',
+      error: new Error('secret detected'),
+    });
+
+    const prevExclude = process.env.INGEST_EXCLUDE_PATHS;
+    try {
+      process.env.INGEST_EXCLUDE_PATHS = 'drafts/**';
+      const server = await freshServer();
+
+      const quarantinedResult = await server['handleExportCitations']({ selector: 'research/quarantined.md' });
+      expect(quarantinedResult.isError).toBe(true);
+      expect(JSON.parse(quarantinedResult.content[0].text as string).error).toMatchObject({
+        code: 'PERMISSION_DENIED',
+        message: expect.stringContaining('quarantined'),
+      });
+
+      const excludedResult = await server['handleExportCitations']({ selector: 'research/drafts/wip.md' });
+      expect(excludedResult.isError).toBe(true);
+      expect(JSON.parse(excludedResult.content[0].text as string).error).toMatchObject({
+        code: 'PERMISSION_DENIED',
+        message: expect.stringContaining('excluded by ingest filters'),
+      });
+
+      const dotDirResult = await server['handleExportCitations']({ selector: 'research/.hidden/secret.md' });
+      expect(dotDirResult.isError).toBe(true);
+      expect(JSON.parse(dotDirResult.content[0].text as string).error).toMatchObject({
+        code: 'PERMISSION_DENIED',
+        message: expect.stringContaining('excluded by ingest filters'),
+      });
+
+      const policyResult = await server['handleExportCitations']({ selector: 'research/.kb-policy.json' });
+      expect(policyResult.isError).toBe(true);
+      expect(JSON.parse(policyResult.content[0].text as string).error).toMatchObject({
+        code: 'PERMISSION_DENIED',
+        message: expect.stringContaining('excluded by ingest filters'),
+      });
+
+      if (process.platform !== 'win32') {
+        const aliasQ = await server['handleExportCitations']({ selector: 'research/alias-q.md' });
+        expect(aliasQ.isError).toBe(true);
+        expect(JSON.parse(aliasQ.content[0].text as string).error).toMatchObject({
+          code: 'PERMISSION_DENIED',
+          message: expect.stringContaining('quarantined'),
+        });
+
+        const aliasDot = await server['handleExportCitations']({ selector: 'research/alias-dot.md' });
+        expect(aliasDot.isError).toBe(true);
+        expect(JSON.parse(aliasDot.content[0].text as string).error).toMatchObject({
+          code: 'PERMISSION_DENIED',
+          message: expect.stringContaining('excluded by ingest filters'),
+        });
+      }
+    } finally {
+      if (prevExclude === undefined) {
+        delete process.env.INGEST_EXCLUDE_PATHS;
+      } else {
+        process.env.INGEST_EXCLUDE_PATHS = prevExclude;
+      }
+    }
   });
 
   // --- handleRetrieveKnowledge ----------------------------------------------

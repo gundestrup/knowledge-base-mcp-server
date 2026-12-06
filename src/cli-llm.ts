@@ -19,6 +19,10 @@ import {
   stopManagedUnit,
   uninstallManagedProfiles,
 } from './llm-service.js';
+import {
+  OPENROUTER_DEFAULT_CHAT_URL,
+  resolveLlmProvider,
+} from './config/llm-provider.js';
 
 export const LLM_HELP = `kb llm — manage local LLM endpoints for kb ask
 
@@ -55,16 +59,16 @@ export async function runLlm(rest: string[]): Promise<number> {
   }
   try {
     switch (verb) {
-      case 'status': return runStatus(rest.slice(1));
-      case 'probe': return runProbe(rest.slice(1));
-      case 'use-endpoint': return runUseEndpoint(rest.slice(1));
-      case 'install': return runInstall(rest.slice(1));
-      case 'start': return runServiceVerb(rest.slice(1), 'start');
-      case 'stop': return runServiceVerb(rest.slice(1), 'stop');
-      case 'restart': return runServiceVerb(rest.slice(1), 'restart');
-      case 'set-model': return runSetModel(rest.slice(1));
-      case 'uninstall': return runUninstall(rest.slice(1));
-      case 'reap': return runReap(rest.slice(1));
+      case 'status': return await runStatus(rest.slice(1));
+      case 'probe': return await runProbe(rest.slice(1));
+      case 'use-endpoint': return await runUseEndpoint(rest.slice(1));
+      case 'install': return await runInstall(rest.slice(1));
+      case 'start': return await runServiceVerb(rest.slice(1), 'start');
+      case 'stop': return await runServiceVerb(rest.slice(1), 'stop');
+      case 'restart': return await runServiceVerb(rest.slice(1), 'restart');
+      case 'set-model': return await runSetModel(rest.slice(1));
+      case 'uninstall': return await runUninstall(rest.slice(1));
+      case 'reap': return await runReap(rest.slice(1));
       default:
         process.stderr.write(`kb llm: unknown subcommand '${verb}'\n`);
         return 2;
@@ -105,7 +109,12 @@ async function runStatus(rest: string[]): Promise<number> {
 }
 
 async function runProbe(rest: string[]): Promise<number> {
-  let endpoint = process.env.KB_LLM_ENDPOINT || 'http://127.0.0.1:8080/v1/chat/completions';
+  // Issue #1346 — with KB_LLM_PROVIDER=openrouter the default probe target is
+  // the hosted OpenRouter API, not the local-research-agent URL.
+  let endpoint = process.env.KB_LLM_ENDPOINT
+    || (resolveLlmProvider().provider === 'openrouter'
+      ? OPENROUTER_DEFAULT_CHAT_URL
+      : 'http://127.0.0.1:8080/v1/chat/completions');
   let expectedProvider: string | undefined;
   let expectedModel: string | undefined;
   for (let index = 0; index < rest.length; index += 1) {

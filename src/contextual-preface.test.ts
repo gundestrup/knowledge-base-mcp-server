@@ -47,6 +47,7 @@ beforeEach(async () => {
     KB_LLM_FAKE: process.env.KB_LLM_FAKE,
     KB_LOG_FORMAT: process.env.KB_LOG_FORMAT,
     KB_CONTEXTUAL_MAX_TOKENS: process.env.KB_CONTEXTUAL_MAX_TOKENS,
+    KB_ASK_REDACT_OUTBOUND: process.env.KB_ASK_REDACT_OUTBOUND,
   };
   // Set BEFORE the dynamic import so config/paths.ts reads the right
   // value at module-init time. The contextual-preface module reads
@@ -498,6 +499,40 @@ describe('resolveContextualPrefaces — LLM call + sidecar', () => {
     expect(parsed.chunks[0].next_retry_after).toEqual(expect.any(String));
   });
 
+  it('classifies HTTP 429 as llm_throttled with a minutes-scale retry window', async () => {
+    FETCH_MOCK.mockImplementation(async () =>
+      new Response(JSON.stringify({ error: { message: 'Too many requests' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const { resolveContextualPrefaces, sidecarPathFor } = await loadModule();
+    const source = path.join(tempDir, 'note.md');
+
+    const before = Date.now();
+    const result = await resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'h',
+      documentBody: 'b',
+      chunks: ['c'],
+    });
+
+    expect(result).toEqual([null]);
+
+    const parsed = JSON.parse(await fsp.readFile(sidecarPathFor(source, 'alpha'), 'utf-8'));
+    expect(parsed.chunks[0]).toMatchObject({
+      preface: null,
+      error_code: 'llm_throttled',
+    });
+    const retryAt = Date.parse(parsed.chunks[0].next_retry_after);
+    const elapsed = retryAt - before;
+    // Throttled retries in minutes (~15min), not the llm_unreachable 24h or
+    // the llm_malformed 1h window.
+    expect(elapsed).toBeGreaterThanOrEqual(10 * 60 * 1_000);
+    expect(elapsed).toBeLessThanOrEqual(20 * 60 * 1_000);
+  });
+
   it('respects next_retry_after on subsequent calls (no LLM during backoff)', async () => {
     FETCH_MOCK.mockImplementation(async () => {
       throw new Error('network unreachable');
@@ -822,5 +857,57 @@ describe('classifyContextualSidecarChunks — cache-aware reindex estimate (#408
     await fsp.writeFile(sidecarPath, '{ not valid json', 'utf-8');
     const tally = await mod.classifyContextualSidecarChunks(source, 'alpha', 2);
     expect(tally).toEqual({ cache_hits: 0, retry_skips: 0, cold_chunks: 2 });
+  });
+});
+
+describe('resolveContextualPrefaces — outbound redaction (issue #1348)', () => {
+  it('scrubs secrets from preface prompts bound for a remote endpoint', async () => {
+    // A non-loopback KB_LLM_ENDPOINT counts as remote even without
+    // KB_LLM_PROVIDER=openrouter — the preface payload leaves the machine.
+    setEnv('KB_LLM_ENDPOINT', 'https://llm.example.com/v1/chat/completions');
+    delete process.env.KB_ASK_REDACT_OUTBOUND;
+    FETCH_MOCK.mockImplementation(async () => llmResponse('preface'));
+    const { resolveContextualPrefaces } = await loadModule();
+
+    const SECRET = 'ghp_FAKE111222333444555666777888999aaa';
+    const result = await resolveContextualPrefaces({
+      source: path.join(tempDir, 'foo.md'),
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-hash-redact',
+      documentBody: `doc body token=${SECRET} now`, // pragma: allowlist secret
+      chunks: [`chunk with token=${SECRET}`], // pragma: allowlist secret
+    });
+
+    expect(result).toEqual(['preface']);
+    expect(FETCH_MOCK).toHaveBeenCalledTimes(1);
+    const init = FETCH_MOCK.mock.calls[0]?.[1] as RequestInit | undefined;
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      messages?: Array<{ content?: string }>;
+    };
+    const payload = body.messages?.map((m) => m.content).join('\n') ?? '';
+    expect(payload).not.toContain(SECRET);
+    expect(payload).toContain('[REDACTED]');
+  });
+
+  it('leaves preface prompts untouched for a loopback endpoint', async () => {
+    delete process.env.KB_ASK_REDACT_OUTBOUND;
+    FETCH_MOCK.mockImplementation(async () => llmResponse('preface'));
+    const { resolveContextualPrefaces } = await loadModule();
+
+    const SECRET = 'ghp_FAKE111222333444555666777888999aaa';
+    await resolveContextualPrefaces({
+      source: path.join(tempDir, 'foo.md'),
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-hash-local',
+      documentBody: 'doc body',
+      chunks: [`chunk with token=${SECRET}`], // pragma: allowlist secret
+    });
+
+    const init = FETCH_MOCK.mock.calls[0]?.[1] as RequestInit | undefined;
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      messages?: Array<{ content?: string }>;
+    };
+    const payload = body.messages?.map((m) => m.content).join('\n') ?? '';
+    expect(payload).toContain(SECRET);
   });
 });

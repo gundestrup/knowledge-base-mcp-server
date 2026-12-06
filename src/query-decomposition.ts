@@ -4,6 +4,10 @@ import { chunkIdFromMetadata } from './rrf.js';
 import { defaultDecompositionCache } from './decomposition-cache.js';
 import type { DecompositionCache } from './decomposition-cache.js';
 import { resolveLlmProvider } from './config/llm-provider.js';
+import {
+  redactOutboundLlmMessages,
+  resolveLlmOutboundRedactionEnabled,
+} from './outbound-redaction.js';
 import { readLlmContextPolicy } from './sensitivity-policy.js';
 
 export const QUERY_DECOMPOSITION_SCHEMA_VERSION = 'kb.search.query-decomposition.v1';
@@ -195,13 +199,18 @@ export function createLocalLlmQueryDecomposer(
           temperature: 0,
           timeoutMs: options.timeoutMs ?? 30_000,
           retry: false,
-          messages: [
-            {
-              role: 'system',
-              content: 'Return strict JSON: {"subqueries":["..."]}. Split multi-hop retrieval questions into concise evidence-seeking subqueries.',
-            },
-            { role: 'user', content: query },
-          ],
+          // Issue #1348 — the query text can carry secrets; scrub before the
+          // payload crosses the boundary to a remote endpoint.
+          messages: redactOutboundLlmMessages(
+            [
+              {
+                role: 'system',
+                content: 'Return strict JSON: {"subqueries":["..."]}. Split multi-hop retrieval questions into concise evidence-seeking subqueries.',
+              },
+              { role: 'user', content: query },
+            ],
+            resolveLlmOutboundRedactionEnabled(process.env, endpoint),
+          ),
         });
         const parsed = parseLlmSubqueries(result.content);
         if (parsed.length === 0) return fallback.decompose(query);
@@ -239,24 +248,29 @@ export function createLocalLlmQueryDecomposer(
           temperature: 0,
           timeoutMs: options.timeoutMs ?? 30_000,
           retry: false,
-          messages: [
-            {
-              role: 'system',
-              content: 'Return strict JSON: {"sufficient":boolean,"missing_aspects":["..."]}. Judge whether the evidence set, as a set, covers the question.',
-            },
-            {
-              role: 'user',
-              content: JSON.stringify({
-                query,
-                subqueries: history.map((entry) => entry.query),
-                evidence: llmEvidence.slice(0, 20).map((entry) => ({
-                  id: entry.id,
-                  source: entry.source,
-                  text: entry.content.slice(0, 800),
-                })),
-              }),
-            },
-          ],
+          // Issue #1348 — evidence text is arbitrary KB content; scrub secrets
+          // before the payload reaches a remote endpoint.
+          messages: redactOutboundLlmMessages(
+            [
+              {
+                role: 'system',
+                content: 'Return strict JSON: {"sufficient":boolean,"missing_aspects":["..."]}. Judge whether the evidence set, as a set, covers the question.',
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  query,
+                  subqueries: history.map((entry) => entry.query),
+                  evidence: llmEvidence.slice(0, 20).map((entry) => ({
+                    id: entry.id,
+                    source: entry.source,
+                    text: entry.content.slice(0, 800),
+                  })),
+                }),
+              },
+            ],
+            resolveLlmOutboundRedactionEnabled(process.env, endpoint),
+          ),
           beforeAttempt: assertEvidencePolicy,
         });
         const parsed = parseLlmSufficiency(result.content);
@@ -313,7 +327,8 @@ export async function runQueryDecomposition(
     return emptyQueryDecompositionResult(options, budget, startedAt, now, 'timeout');
   }
   const rawSubqueries = decomposed.value;
-  const subqueries = dedupeQueries([options.query, ...rawSubqueries]).slice(0, budget.maxSubqueries);
+  const dedupedSubqueries = dedupeQueries([options.query, ...rawSubqueries]);
+  const subqueries = dedupedSubqueries.slice(0, budget.maxSubqueries);
   const evidenceById = new Map<string, QueryDecompositionEvidence>();
   const history: QueryDecompositionSubqueryTrace[] = [];
   let stopReason: QueryDecompositionStopReason = 'exhausted_subqueries';
@@ -404,13 +419,14 @@ export async function runQueryDecomposition(
     }
   }
 
-  if (stopReason === 'exhausted_subqueries' && subqueries.length >= budget.maxSubqueries && history.length < rawSubqueries.length + 1) {
+  if (stopReason === 'exhausted_subqueries' && subqueries.length >= budget.maxSubqueries && history.length < dedupedSubqueries.length) {
     stopReason = 'max_subqueries';
   }
 
   const evidence = Array.from(evidenceById.values());
+  const normalizedOriginalQuery = trimQuestion(options.query);
   return {
-    results: evidenceToResults(rankEvidenceForResults(evidence, options.query)).slice(0, options.k),
+    results: evidenceToResults(rankEvidenceForResults(evidence, normalizedOriginalQuery)).slice(0, options.k),
     trace: {
       schemaVersion: QUERY_DECOMPOSITION_SCHEMA_VERSION,
       provider: options.provider.name,
@@ -511,11 +527,12 @@ function rankEvidenceForResults(
   evidence: readonly QueryDecompositionEvidence[],
   originalQuery: string,
 ): QueryDecompositionEvidence[] {
+  const normalizedOriginal = trimQuestion(originalQuery);
   return evidence
     .map((entry, index) => ({ entry, index }))
     .sort((left, right) => {
-      const leftOriginalOnly = left.entry.firstSeenSubquery === originalQuery && left.entry.retrieverQueryCount === 1;
-      const rightOriginalOnly = right.entry.firstSeenSubquery === originalQuery && right.entry.retrieverQueryCount === 1;
+      const leftOriginalOnly = left.entry.firstSeenSubquery === normalizedOriginal && left.entry.retrieverQueryCount === 1;
+      const rightOriginalOnly = right.entry.firstSeenSubquery === normalizedOriginal && right.entry.retrieverQueryCount === 1;
       if (leftOriginalOnly !== rightOriginalOnly) return leftOriginalOnly ? 1 : -1;
       if (left.entry.retrieverQueryCount !== right.entry.retrieverQueryCount) {
         return right.entry.retrieverQueryCount - left.entry.retrieverQueryCount;
@@ -537,7 +554,11 @@ async function callProviderWithinDeadline<T>(
     const timeout = new Promise<typeof PROVIDER_TIMEOUT>((resolve) => {
       timer = setTimeout(() => resolve(PROVIDER_TIMEOUT), remainingMs);
     });
-    const result = await Promise.race([call(), timeout]);
+    const pending = call();
+    // Prevent an unhandledRejection if the timeout wins the race and `call()`
+    // subsequently rejects.
+    pending.catch(() => undefined);
+    const result = await Promise.race([pending, timeout]);
     if (result === PROVIDER_TIMEOUT) return { timedOut: true };
     return { timedOut: false, value: result };
   } finally {

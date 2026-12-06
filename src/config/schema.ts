@@ -39,11 +39,14 @@ import {
   MAX_DAEMON_CLIENT_TIMEOUT_MS,
 } from '../daemon-client.js';
 import {
+  DAEMON_DRAIN_TIMEOUT_ENV,
   DAEMON_MAX_CONCURRENCY_ENV,
   DAEMON_QUEUE_MAX_ENV,
+  DEFAULT_DAEMON_DRAIN_TIMEOUT_MS,
   DEFAULT_DAEMON_MAX_CONCURRENCY,
   DEFAULT_DAEMON_QUEUE_MAX,
   MAX_DAEMON_CONCURRENCY,
+  MAX_DAEMON_DRAIN_TIMEOUT_MS,
   MAX_DAEMON_QUEUE_MAX,
 } from '../daemon-admission.js';
 import { closestSuggestion, levenshteinDistance } from '../suggestion-core.js';
@@ -192,8 +195,8 @@ export const CONFIG_SCHEMA: readonly ConfigSpec[] = [
   { name: 'KB_PROVIDER_BREAKER', kind: 'boolean', default: 'on', booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Enables the process-shared open/half-open circuit breaker for embedding and LLM provider calls.' },
   { name: 'KB_PROVIDER_BREAKER_FAILURE_THRESHOLD', kind: 'integer', default: '3', min: 1, max: 100, integerSyntax: 'digits', description: 'Consecutive provider failures before the circuit opens.' },
   { name: 'KB_PROVIDER_BREAKER_COOLDOWN_MS', kind: 'duration', default: '30000', min: 1, max: 3600000, description: 'Open-circuit cooldown before a single half-open recovery probe is allowed.' },
-  { name: 'KB_EMBED_TIMEOUT_MS', kind: 'duration', default: '120000', min: 1, description: 'Per-call deadline for network embedding-provider calls; on expiry the call fails with PROVIDER_TIMEOUT and the circuit breaker records it.' },
-  { name: 'KB_READY_TIMEOUT_MS', kind: 'duration', default: '5000', min: 1, description: 'Deadline for the remote transport GET /ready probe; on expiry /ready returns a bounded 503 error payload instead of blocking on a cold/hung embedding backend up to KB_EMBED_TIMEOUT_MS.' },
+  { name: 'KB_EMBED_TIMEOUT_MS', kind: 'duration', default: '120000', min: 1, max: 2_147_483_647, description: 'Per-call deadline for network embedding-provider calls; on expiry the call fails with PROVIDER_TIMEOUT and the circuit breaker records it.' },
+  { name: 'KB_READY_TIMEOUT_MS', kind: 'duration', default: '5000', min: 1, max: 2_147_483_647, description: 'Deadline for the remote transport GET /ready probe; on expiry /ready returns a bounded 503 error payload instead of blocking on a cold/hung embedding backend up to KB_EMBED_TIMEOUT_MS.' },
 
   { name: 'INDEXING_BATCH_SIZE', kind: 'integer', docDefault: '64; 16 when EMBEDDING_PROVIDER=ollama', defaultValue: (env) => String(defaultIndexingBatchSize(effectiveStringValue(env, 'EMBEDDING_PROVIDER', 'huggingface'))), min: 1, max: 512, description: 'Number of chunks embedded per provider request during indexing.' },
   { name: 'KB_INDEXING_CONCURRENCY', kind: 'integer', default: '1', min: 1, max: 4, description: 'Number of embedding batches indexed in parallel.' },
@@ -221,8 +224,8 @@ export const CONFIG_SCHEMA: readonly ConfigSpec[] = [
 
   { name: 'KB_CONTEXTUAL_RETRIEVAL', kind: 'boolean', default: 'off', booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Enables LLM contextual prefaces during ingest.' },
   { name: 'KB_RETRIEVAL_VIEWS', kind: 'csv', default: '', description: 'Extra per-chunk representations (section, metadata, summary) built and indexed alongside the passage view for multi-view retrieval.' },
-  { name: 'KB_CONTEXTUAL_MAX_TOKENS', kind: 'integer', default: '150', min: 20, max: 1000, description: 'Maximum tokens generated for each LLM contextual preface during ingest.' },
-  { name: 'KB_CONTEXTUAL_CONCURRENCY', kind: 'integer', default: '10', min: 1, max: 64, description: 'Number of contextual-preface LLM calls issued in parallel during ingest.' },
+  { name: 'KB_CONTEXTUAL_MAX_TOKENS', kind: 'integer', default: '500', min: 20, max: 1000, description: 'Maximum tokens generated for each LLM contextual preface during ingest; reasoning models consume part of this budget for thinking tokens.' },
+  { name: 'KB_CONTEXTUAL_CONCURRENCY', kind: 'integer', default: '3', min: 1, max: 64, description: "Number of contextual-preface LLM calls issued in parallel during ingest; keep at or below the provider's concurrent-request quota (Ollama Cloud Pay-as-you-go/Pro allow 3; Max/Team allow 10)." },
   { name: 'KB_LLM_ENDPOINT', kind: 'url', protocols: ['http:', 'https:', 'mock:'], description: 'OpenAI-compatible LLM endpoint used by kb ask and contextual retrieval.' },
   { name: 'KB_LLM_MODEL', kind: 'string', description: 'Model name sent to the configured LLM endpoint for kb ask and contextual retrieval.' },
   { name: 'KB_LLM_PROVIDER', kind: 'enum', values: ['local', 'openrouter'], default: 'local', description: 'LLM provider profile: a local OpenAI-compatible server or remote OpenRouter.' },
@@ -250,7 +253,7 @@ export const CONFIG_SCHEMA: readonly ConfigSpec[] = [
   { name: 'KB_GATE_EMPTY_VERDICT', kind: 'boolean', default: 'off', booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Allows the relevance gate to return a terminal empty verdict when nothing is judged relevant; kept opt-in due to false-empty risk.' },
   { name: 'KB_GATE_SCORE_FLOOR', kind: 'number', default: '0.95', min: 0, max: 1, description: 'Similarity-score floor the statistical relevance gate uses to decide whether a result is relevant.' },
   { name: 'KB_GATE_JUDGE_INPUT', kind: 'integer', default: '10', min: 1, max: 1000, description: 'Maximum number of candidate results fed into the relevance-gate LLM judge.' },
-  { name: 'KB_GATE_LLM_TIMEOUT_MS', kind: 'duration', default: '8000', min: 1, description: 'Per-call timeout for the relevance-gate LLM judge request.' },
+  { name: 'KB_GATE_LLM_TIMEOUT_MS', kind: 'duration', default: '8000', min: 1, max: 2_147_483_647, description: 'Per-call timeout for the relevance-gate LLM judge request.' },
   { name: 'KB_GATE_MIN_TASK_TOKENS', kind: 'integer', default: '8', min: 1, description: 'Minimum token count a task-context string must have before the gate treats it as usable context.' },
   { name: 'KB_GATE_LLM_ENDPOINT', kind: 'url', protocols: ['http:', 'https:', 'mock:'], description: 'LLM judge endpoint for the relevance gate; falls back to KB_LLM_ENDPOINT when unset.' },
   { name: 'KB_GATE_LLM_MODEL', kind: 'string', description: 'Model used by the relevance-gate LLM judge; falls back to KB_LLM_MODEL when unset.' },
@@ -274,14 +277,14 @@ export const CONFIG_SCHEMA: readonly ConfigSpec[] = [
   { name: 'KB_INJECTION_GUARD_WRAP_CLOSE', kind: 'string', description: 'Closing marker inserted after untrusted document content when wrapping is enabled.' },
   { name: 'KB_SHIELD', kind: 'enum', values: ['on', 'off'], default: 'on', description: 'Enables retrieval-time injection signal scanning; set exactly to off to omit injection_signals.' },
   { name: 'KB_EDITOR_URI', kind: 'enum', values: ['vscode', 'cursor', 'file', 'none'], default: 'none', description: 'Editor deep-link scheme used for source links in results: vscode, cursor, file, or none.' },
-  { name: 'FRONTMATTER_EXTRAS_WIRE_VISIBLE', kind: 'boolean', default: 'false', description: 'Exposes extra frontmatter fields in the retrieval and ask output payloads.' },
+  { name: 'FRONTMATTER_EXTRAS_WIRE_VISIBLE', kind: 'boolean', default: 'false', booleanValues: ['true', 'false'], truthyValues: ['true'], description: 'Exposes extra frontmatter fields in the retrieval and ask output payloads.' },
 
   { name: 'KB_LOG_FORMAT', kind: 'enum', values: ['text', 'canonical', 'both'], default: 'both', description: 'Log output format: human text, structured canonical lines, or both.' },
   { name: 'LOG_LEVEL', kind: 'enum', values: ['debug', 'info', 'warn', 'error'], default: 'info', description: 'Minimum severity of emitted log records.' },
   { name: 'LOG_FILE', kind: 'path', description: 'Path to the runtime log file, also the default source read by kb logs and kb diagnose.' },
   { name: 'KB_LOG_MAX_BYTES', kind: 'integer', min: 1, description: 'Enables size-based LOG_FILE rotation when set to a positive byte cap.' },
   { name: 'KB_LOG_MAX_FILES', kind: 'integer', default: '5', min: 1, description: 'Retained rotated LOG_FILE generations when KB_LOG_MAX_BYTES enables rotation.' },
-  { name: 'KB_LOG_VERBOSE', kind: 'boolean', default: 'off', description: 'Emits extra verbose debug logging in MCP server request handlers when set to 1.' },
+  { name: 'KB_LOG_VERBOSE', kind: 'boolean', default: '0', booleanValues: ['1', '0'], truthyValues: ['1'], description: 'Emits extra verbose debug logging in MCP server request handlers when set to 1.' },
   { name: 'KB_SLOW_QUERY_MS', kind: 'duration', min: 1, description: 'Latency threshold above which query canonical-log events are flagged slow and upgraded to warn.' },
   { name: 'KB_METRICS_EXPORT', kind: 'boolean', default: 'off', booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Exposes the OpenMetrics text endpoint on the loopback HTTP daemon.' },
   { name: 'KB_FLAT_SEARCH_P95_ADVISORY_MS', kind: 'duration', default: String(DEFAULT_FLAT_SEARCH_P95_ADVISORY_MS), min: 1, description: 'Advisory p95 latency bound for flat-index search; kb stats and kb doctor warn when it is exceeded.' },
@@ -296,7 +299,7 @@ export const CONFIG_SCHEMA: readonly ConfigSpec[] = [
   { name: 'KB_DAEMON_PORT', kind: 'integer', default: '17799', min: 1, max: 65535, description: 'TCP port for the daemon client when no URL or socket is configured.' },
   { name: 'KB_DAEMON_CLIENT_TIMEOUT_MS', kind: 'duration', default: String(DEFAULT_DAEMON_CLIENT_TIMEOUT_MS), min: 1, max: MAX_DAEMON_CLIENT_TIMEOUT_MS, integerSyntax: 'digits', description: 'Timeout in milliseconds for daemon command requests.' },
   { name: 'KB_DAEMON_HEALTH_TIMEOUT_MS', kind: 'duration', default: String(DEFAULT_DAEMON_HEALTH_TIMEOUT_MS), min: 1, max: MAX_DAEMON_CLIENT_TIMEOUT_MS, integerSyntax: 'digits', description: 'Timeout in milliseconds for daemon health requests, capped by any outer autostart deadline.' },
-  { name: 'KB_DAEMON_DRAIN_TIMEOUT_MS', kind: 'duration', default: '5000', min: 0, description: 'Bounded wait (ms) for in-flight kb serve requests to finish on SIGINT/SIGTERM before the daemon force-exits. 0 stops immediately.' },
+  { name: DAEMON_DRAIN_TIMEOUT_ENV, kind: 'duration', default: String(DEFAULT_DAEMON_DRAIN_TIMEOUT_MS), min: 0, max: MAX_DAEMON_DRAIN_TIMEOUT_MS, description: 'Bounded wait (ms) for in-flight kb serve requests to finish on SIGINT/SIGTERM before the daemon force-exits. 0 stops immediately.' },
   { name: DAEMON_MAX_CONCURRENCY_ENV, kind: 'integer', default: String(DEFAULT_DAEMON_MAX_CONCURRENCY), min: 1, max: MAX_DAEMON_CONCURRENCY, integerSyntax: 'digits', description: 'Maximum concurrent kb serve daemon requests admitted at once; excess requests queue (up to KB_DAEMON_QUEUE_MAX) then get 429. Tune down on smaller boxes.' },
   { name: DAEMON_QUEUE_MAX_ENV, kind: 'integer', default: String(DEFAULT_DAEMON_QUEUE_MAX), min: 0, max: MAX_DAEMON_QUEUE_MAX, integerSyntax: 'digits', description: 'Bounded backlog of kb serve daemon requests queued beyond the KB_DAEMON_MAX_CONCURRENCY cap; further requests get 429 + Retry-After. 0 rejects immediately once the concurrency slots are full.' },
   { name: 'KB_DAEMON_AUTOSTART', kind: 'boolean', default: 'off', booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Lets clients auto-spawn a detached daemon when none is running.' },
@@ -332,7 +335,7 @@ export const CONFIG_SCHEMA: readonly ConfigSpec[] = [
   { name: 'KB_SEARCH_SNIPPET', kind: 'string', description: 'Default kb search snippet mode; accepts off aliases, on aliases, or a positive line count.' },
 
   { name: 'KB_MCP_PROMPTS', kind: 'boolean', default: 'off', booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Advertises the MCP prompts capability with read-only KB prompt templates.' },
-  { name: 'KB_ASK_REDACT_OUTBOUND', kind: 'boolean', docDefault: 'on when KB_LLM_PROVIDER=openrouter (remote); off for local', defaultValue: (env) => (((env.KB_LLM_PROVIDER ?? '').trim().toLowerCase() === 'openrouter') ? 'on' : 'off'), booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Scrub secrets (via redactSecrets) from the assembled kb ask prompt before it is sent to a remote LLM. Defaults on for remote providers; set explicitly to scrub (or skip) on the local path.' },
+  { name: 'KB_ASK_REDACT_OUTBOUND', kind: 'boolean', docDefault: 'on when the LLM endpoint is remote (KB_LLM_PROVIDER=openrouter or a non-loopback KB_*_LLM_ENDPOINT/--endpoint URL); off for local', defaultValue: (env) => (((env.KB_LLM_PROVIDER ?? '').trim().toLowerCase() === 'openrouter') ? 'on' : 'off'), booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Scrub secrets (via redactSecrets) from outbound LLM prompts (kb ask, relevance judge, contextual prefaces, query decomposition) before they are sent to a remote LLM. Defaults on for remote endpoints; set explicitly to scrub (or skip) on the local path.' },
   { name: 'KB_ASK_CACHE', kind: 'boolean', default: 'off', booleanValues: QUERY_CACHE_BOOL_VALUES, truthyValues: ['on', 'true', '1', 'yes', 'enabled'], description: 'Enables the opt-in kb ask / ask_knowledge answer cache keyed by query + retrieved-context fingerprint + embedding model + LLM profile. Invalidates implicitly when the retrieved context changes.' },
   { name: 'KB_ASK_CACHE_DISK_MAX_MB', kind: 'number', default: '64', min: 0.000001, description: 'Disk-size cap (MiB) for the answer cache; oldest entries are evicted first on write.' },
   // max 2^31-1: above Node's 32-bit setTimeout ceiling the delay overflows to 1ms (#889); resolveAskLlmTimeoutMs clamps to the same bound.
@@ -341,6 +344,7 @@ export const CONFIG_SCHEMA: readonly ConfigSpec[] = [
   { name: 'KB_OTEL_TRACES', kind: 'boolean', default: 'off', booleanValues: YES_NO_BOOL_VALUES, truthyValues: YES_NO_TRUTHY_VALUES, description: 'Opt into OpenTelemetry (OTLP) distributed trace export for the retrieve/ask pipeline. Off by default and zero-cost when disabled; when on, the optional @opentelemetry/* packages are lazily loaded and spans are exported via OTLP/HTTP. Honors the standard OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_SERVICE_NAME env vars.' },
   { name: 'OTEL_EXPORTER_OTLP_ENDPOINT', kind: 'url', protocols: ['http:', 'https:'], description: 'Standard OpenTelemetry OTLP collector endpoint used for trace export when KB_OTEL_TRACES is enabled (e.g. http://localhost:4318).' },
   { name: 'OTEL_SERVICE_NAME', kind: 'string', docDefault: 'knowledge-base-mcp-server', description: 'Standard OpenTelemetry service.name attached to exported traces when KB_OTEL_TRACES is enabled.' },
+  { name: 'KB_BUILD_COMMIT', kind: 'string', emptyUsesDefault: true, docDefault: 'git rev-parse HEAD (or unknown)', description: 'Build commit SHA (7-40 hex characters) reported by kb stats, kb_stats, kb serve (/health), and kb doctor --bug-report when git metadata is unavailable (falls back to SOURCE_VERSION, GIT_COMMIT, then git HEAD).' },
 ] as const;
 
 const SCHEMA_NAMES = CONFIG_SCHEMA.map((spec) => spec.name);
@@ -471,6 +475,12 @@ function validateSpec(
     case 'url':
       return validateUrl(spec, value, displayValue, source);
     case 'csv':
+      if (
+        spec.name === 'MCP_ALLOWED_ORIGINS'
+        && value.split(',').map((entry) => entry.trim()).includes('*')
+      ) {
+        return finding(spec.name, 'error', spec.kind, source, displayValue, "wildcard '*' is rejected; list explicit origins");
+      }
       return finding(spec.name, 'ok', spec.kind, source, displayValue, 'valid comma-separated list');
     case 'path':
       return finding(spec.name, value === '' ? 'warn' : 'ok', spec.kind, source, displayValue, value === '' ? 'empty path' : 'valid path string');
@@ -575,6 +585,19 @@ function validateDependencies(
       String(chunkOverlap),
       'KB_CHUNK_OVERLAP must be less than KB_CHUNK_SIZE ' +
         `(expected KB_CHUNK_OVERLAP < KB_CHUNK_SIZE; received KB_CHUNK_OVERLAP=${chunkOverlap}, KB_CHUNK_SIZE=${chunkSize})`,
+    ));
+  }
+  const hnswM = effectiveIntegerValue(env, 'KB_HNSW_M');
+  const hnswEfConstruction = effectiveIntegerValue(env, 'KB_HNSW_EF_CONSTRUCTION');
+  if (hnswM !== null && hnswM >= 2 && hnswEfConstruction !== null && hnswEfConstruction >= 1 && hnswEfConstruction < hnswM) {
+    findings.push(finding(
+      'KB_HNSW_EF_CONSTRUCTION',
+      'error',
+      'dependency',
+      source,
+      String(hnswEfConstruction),
+      'KB_HNSW_EF_CONSTRUCTION must be >= KB_HNSW_M ' +
+        `(expected KB_HNSW_EF_CONSTRUCTION >= KB_HNSW_M; received KB_HNSW_EF_CONSTRUCTION=${hnswEfConstruction}, KB_HNSW_M=${hnswM})`,
     ));
   }
   if (isOn('KB_RERANK', env.KB_RERANK) && !isNonEmpty(env.KB_RERANK_MODEL)) {
@@ -785,7 +808,12 @@ function normalizeSpecValue(spec: ConfigSpec, value: string | undefined): string
 }
 
 function usesDefaultForEmpty(spec: ConfigSpec): boolean {
-  return spec.emptyUsesDefault === true || (spec.kind !== 'string' && spec.kind !== 'secret');
+  if (spec.emptyUsesDefault === true) return true;
+  if (spec.kind === 'string' || spec.kind === 'secret') return false;
+  if (spec.kind === 'path') {
+    return spec.default !== undefined || spec.defaultValue !== undefined;
+  }
+  return true;
 }
 
 function lowercase(value: string): string {

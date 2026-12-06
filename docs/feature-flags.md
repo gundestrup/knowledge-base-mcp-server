@@ -30,7 +30,7 @@ operator workflow matrix and avoids duplicating the generated schema table.
 | Local LLM endpoint | `KB_LLM_ENDPOINT` | active `kb llm` profile, then local-research-agent default for `kb ask`; unset for contextual ingest unless supplied | `kb ask`, contextual ingest, gate fallback endpoint | Implemented | `kb ask --endpoint=...`, `--llm-profile=...` | `kb llm status` |
 | Fake LLM | `KB_LLM_FAKE` | `off` | `kb ask`, contextual ingest, relevance-gate Stage B | Implemented, dev/test fixture | none | `KB_LLM_FAKE=on kb ask "question" --kb=<name>` |
 | Fake LLM rules | `KB_LLM_FAKE_RULES` | unset | Fake LLM answers, prefaces, judge verdicts | Implemented | none | `KB_LLM_FAKE=on KB_LLM_FAKE_RULES=/path/to/rules.json kb ask "question"` |
-| Gate fallback LLM model id | `KB_LLM_MODEL` | endpoint default | Relevance gate fallback model | Implemented | none | `KB_RELEVANCE_GATE=on KB_LLM_MODEL=<model> kb search "query" --gate --task-context="current task"` |
+| Global LLM model id | `KB_LLM_MODEL` | endpoint default (or OpenRouter default when `KB_LLM_PROVIDER=openrouter`) | `kb ask`, contextual ingest, query decomposition fallback, and relevance-gate fallback | Implemented | none | `KB_LLM_MODEL=<model> kb ask "question" --kb=<name>` |
 | Save generated answer | `kb ask --save-transcript --yes` | off | CLI ask write path | Implemented | `--save-transcript --kb=<name> --yes` | `kb ask "question" --kb=<name> --save-transcript --title="..." --yes` |
 | Frontmatter sensitivity policy | `kb_policy.no_llm_context`, `kb_policy.resource_read`, `kb_policy.sensitivity` | unset | `kb ask`, contextual-preface ingest, relevance-gate Stage B, MCP `ask_knowledge`, MCP `retrieve_knowledge`, MCP `resources/read` | Implemented, author-controlled | per-document frontmatter | add `kb_policy: { no_llm_context: true }`, then run `kb ask ... --format=json` or a gated `kb search` |
 
@@ -125,7 +125,7 @@ is off.
 | Feature | Env var or flag | Default | Surfaces | Status | Per-call override | Validation command |
 |---|---|---:|---|---|---|---|
 | Contextual prefaces | `KB_CONTEXTUAL_RETRIEVAL` | `off` | Ingest, reindex, refresh | Implemented behind opt-in | `kb reindex --with-context` controls the reindex path; env still gates generation | `KB_CONTEXTUAL_RETRIEVAL=on KB_LLM_ENDPOINT=http://127.0.0.1:8080/v1/chat/completions kb reindex --with-context` |
-| Preface token budget | `KB_CONTEXTUAL_MAX_TOKENS` | `150` | Contextual ingest LLM call | Implemented | none | `KB_CONTEXTUAL_RETRIEVAL=on KB_CONTEXTUAL_MAX_TOKENS=120 KB_LLM_ENDPOINT=http://127.0.0.1:8080/v1/chat/completions kb reindex --with-context` |
+| Preface token budget | `KB_CONTEXTUAL_MAX_TOKENS` | `500` | Contextual ingest LLM call | Implemented | none | `KB_CONTEXTUAL_RETRIEVAL=on KB_CONTEXTUAL_MAX_TOKENS=120 KB_LLM_ENDPOINT=http://127.0.0.1:8080/v1/chat/completions kb reindex --with-context` |
 | Preface LLM endpoint | `KB_LLM_ENDPOINT` | unset for contextual ingest | Contextual ingest | Implemented | none | `KB_CONTEXTUAL_RETRIEVAL=on KB_LLM_ENDPOINT=http://127.0.0.1:8080/v1/chat/completions kb reindex --with-context` |
 
 `kb reindex --with-context` accepts `--kb=<name>`, but it is a guard and
@@ -226,7 +226,7 @@ but the model never sees the original character.
 | HuggingFace endpoint URL | `HUGGINGFACE_ENDPOINT_URL` | router URL for the selected model | HuggingFace embedding provider | Implemented | none | `HUGGINGFACE_ENDPOINT_URL=<url> kb doctor` |
 | HuggingFace API key | `HUGGINGFACE_API_KEY` | required for HuggingFace | HuggingFace embedding provider | Implemented | none | `EMBEDDING_PROVIDER=huggingface kb doctor` |
 | MCP ingest tool surface | `KB_INGEST_ENABLED` | `on` | MCP `add_document`, `delete_document`, and `reindex_knowledge_base` tool registration | Implemented | none | `KB_INGEST_ENABLED=false node build/index.js` then inspect `tools/list` |
-| Per-KB write policy | `<kb>/.kb-policy.json` with `{"mutations":"allow"|"deny"}` | missing file or omitted `mutations` means `allow` | MCP `add_document` / `delete_document`; CLI `kb remember` / `kb capture` / `kb import-url` / `kb promote --yes` / `kb ask --save-transcript` managed note writes | Implemented | direct filesystem edit of the policy file only | write `{"mutations":"deny"}` to a shelf policy, then run `kb remember --kb=<name> --title=probe --stdin --yes --no-check-similar` |
+| Per-KB write policy | `<kb>/.kb-policy.json` with `{"mutations":"allow"\|"deny"\|"append-only", "reason"?: string, "surfaces"?: {"mcp"?: ..., "cli"?: ...}}` | missing file or omitted `mutations` means `allow` | MCP `add_document` / `delete_document` / `list_knowledge_bases` / `recommend_knowledge_base`; CLI `kb remember` / `kb capture` / `kb import-url` / `kb promote --yes` / `kb tag --yes` / `kb ask --save-transcript` / `kb list --describe` / `kb where [--writable-only]` | Implemented | direct filesystem edit of the policy file only | write `{"mutations":"deny","reason":"curated"}` to a shelf policy, then run `kb remember --kb=<name> --title=probe --stdin --yes` |
 | Extra ingest extensions | `INGEST_EXTRA_EXTENSIONS` | empty | Ingest and refresh | Implemented | none | `INGEST_EXTRA_EXTENSIONS=.pdf kb search "known phrase" --refresh` |
 | Extra ingest exclusions | `INGEST_EXCLUDE_PATHS` | empty | Ingest and refresh | Implemented | none | `INGEST_EXCLUDE_PATHS="drafts/**" kb search "known phrase" --refresh` |
 | Refresh quiescence guard | `KB_REFRESH_QUIESCE_MS` | `0` | Ingest and refresh | Implemented, opt-in | none | `KB_REFRESH_QUIESCE_MS=1000 kb search "query" --refresh` |
@@ -280,8 +280,8 @@ without changing source.
 
 | Feature | Env var or flag | Default | Surfaces | Status | Per-call override | Validation command |
 |---|---|---:|---|---|---|---|
-| LLM profile config dir | `KB_LLM_CONFIG_DIR` | `$XDG_CONFIG_HOME/kb-llm` or `~/.config/kb-llm` | `kb llm` profile files | Implemented | none | `KB_LLM_CONFIG_DIR=/tmp/kb-llm kb llm status` |
-| LLM lease/state dir | `KB_LLM_STATE_DIR` | `$XDG_STATE_HOME/kb-llm` or `~/.local/state/kb-llm` | `kb llm` lease files and managed-runner stdout/stderr | Implemented | none | `KB_LLM_STATE_DIR=/tmp/kb-llm-state kb llm status` |
+| LLM profile config dir | `KB_LLM_CONFIG_DIR` | `$XDG_CONFIG_HOME/kb/llm` or `~/.config/kb/llm` | `kb llm` profile files | Implemented | none | `KB_LLM_CONFIG_DIR=/tmp/kb-llm kb llm status` |
+| LLM lease/state dir | `KB_LLM_STATE_DIR` | `$XDG_STATE_HOME/kb/llm` or `~/.local/state/kb/llm` | `kb llm` lease files and managed-runner stdout/stderr | Implemented | none | `KB_LLM_STATE_DIR=/tmp/kb-llm-state kb llm status` |
 | Managed systemd unit dir | `KB_LLM_SYSTEMD_USER_DIR` | `~/.config/systemd/user` | `kb llm install` / `uninstall` for `kb-llm@<profile>.service` | Implemented | none | `KB_LLM_SYSTEMD_USER_DIR=$HOME/.config/systemd/user kb llm install --profile=qwen ...` |
 
 ## Rollout Checklist

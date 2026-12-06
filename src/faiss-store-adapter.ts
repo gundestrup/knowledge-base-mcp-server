@@ -3,8 +3,18 @@ import type { EmbeddingsInterface } from '@langchain/core/embeddings';
 import type { Document } from '@langchain/core/documents';
 import { embeddingText } from './contextual-preface.js';
 import { resolveFaissIndexType, type FaissIndexType } from './config/indexing.js';
-import type { QueryCacheLookupStatus, QueryCacheTelemetry } from './query-cache.js';
-import type { SearchIndexAdapter } from './search-index-adapter.js';
+import type {
+  EmbeddedDocumentsBatch,
+  FaissSearchTimingSink,
+  QueryEmbeddingLookup,
+  SearchIndexAdapter,
+} from './search-index-adapter.js';
+
+export type {
+  EmbeddedDocumentsBatch,
+  FaissSearchTimingSink,
+  QueryEmbeddingLookup,
+} from './search-index-adapter.js';
 
 type ScoredFaissDocument = [Document, number];
 
@@ -135,25 +145,6 @@ function getVectorSearch(store: FaissStore): FaissStoreWithVectorSearch['similar
     : null;
 }
 
-export interface FaissSearchTimingSink {
-  embed_query_ms?: number;
-  query_cache?: QueryCacheLookupStatus | 'unavailable';
-  query_cache_telemetry?: QueryCacheTelemetry;
-  faiss_search_ms?: number;
-  query_search_ms?: number;
-}
-
-export interface QueryEmbeddingLookup {
-  embedding: number[];
-  status: QueryCacheLookupStatus;
-  telemetry: QueryCacheTelemetry;
-}
-
-export interface EmbeddedDocumentsBatch {
-  documents: readonly Document[];
-  vectors: number[][];
-}
-
 /**
  * Small boundary around @langchain/community's FaissStore.
  *
@@ -254,6 +245,13 @@ export class FaissStoreAdapter implements SearchIndexAdapter {
     timing?: FaissSearchTimingSink;
     getQueryEmbedding: () => Promise<QueryEmbeddingLookup>;
   }): Promise<ScoredFaissDocument[]> {
+    // Native faiss::IndexFlat::search aborts the process with SIGABRT when
+    // k <= 0 or ntotal === 0 (mirroring HnswIndexAdapter's guard). Check
+    // `store.index?.ntotal` defensively so lightweight unit-test mocks without
+    // a native index handle continue to exercise the adapter.
+    if (options.k <= 0) return [];
+    const indexHandle = (this.store as unknown as { index?: { ntotal?: () => number } }).index;
+    if (typeof indexHandle?.ntotal === 'function' && indexHandle.ntotal() === 0) return [];
     const vectorSearch = getVectorSearch(this.store);
     if (vectorSearch === null) {
       const queryStartedAt = Date.now();
