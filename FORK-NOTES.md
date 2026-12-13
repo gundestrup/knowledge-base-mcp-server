@@ -96,6 +96,15 @@ The plist runs `build/index.js`, so a rebuild alone changes nothing until
 the kickstart. Running sessions keep their already-loaded code — they
 pick up the new build on their next launch/connect.
 
+### launchd `ProcessType` caveat (macOS 27+)
+
+Do not set `ProcessType` to `Background` in the LaunchAgent. In a controlled
+test on macOS 27.2.1, launchd kept a Homebrew Node startup at priority 4 for
+minutes while `dyld`/Node initialization never completed; the same service
+without the key reached `/health` in ~23 s. If a kickstart leaves no listener
+and `ps` shows priority 4 or the process stuck as `xpcproxy`, remove the key,
+`bootout`/`bootstrap` the agent, and recheck `/health`.
+
 ### Manage
 
 ```bash
