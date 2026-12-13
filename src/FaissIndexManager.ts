@@ -1,23 +1,25 @@
 // FaissIndexManager.ts — RFC 013 M1+M2 (multi-model layout).
 import * as fsp from 'fs/promises';
 import * as path from 'path';
-import type { EmbeddingsInterface } from '@langchain/core/embeddings';
 import { Document } from "@langchain/core/documents";
 import { emitCanonicalLog, type CanonicalProcess } from './canonical-log.js';
 import { createEmbeddingsClient, embeddingTaskPrefixesFor, type EmbeddingsClient } from './embedding-provider.js';
 import { handleFsOperationError, isPermissionError, toError } from './error-utils.js';
+import { FRONTMATTER_EXTRAS_WIRE_VISIBLE } from './config/retrieval.js';
+import { isContextualRetrievalEnabled } from './config/contextual-preface.js';
 import { calculateSHA256, pathExists, writeFileAtomicDurable } from './file-utils.js';
 import {
   buildChunkManifest,
   buildChunkDocuments,
+  buildChunkDocumentsWithSemanticHash,
+  computeSemanticSourceHash,
   countStableChunkPrefix,
+  isMarkdownSource,
   readChunkManifest,
   type ChunkManifest,
-  normalizeChunkTextForEmbedding,
   writeChunkManifests,
   writeSidecarHashes,
 } from './file-ingest.js';
-import { purgeIndexDirPreservingLedgers } from './index-ledger-files.js';
 import { loadFile } from './loaders.js';
 import {
   FAISS_INDEX_PATH,
@@ -67,7 +69,6 @@ import {
 } from './faiss-store-layout.js';
 import {
   checkFreshnessManifest,
-  freshnessManifestPath,
   writeFreshnessManifest,
 } from './freshness-manifest.js';
 import {
@@ -82,11 +83,7 @@ import {
   type ScoredDocument,
   type SimilaritySearchFilters,
 } from './search-filters.js';
-import {
-  buildChunkCitation,
-  parseChunkReference,
-  type ChunkReference,
-} from './chunk-id.js';
+import type { ChunkReference } from './chunk-id.js';
 import {
   METADATA_SIDECAR_FILENAME,
   buildSidecarRowFromDocument,
@@ -103,6 +100,11 @@ import { queryEmbeddingCache, type QueryCacheLookupStatus, type QueryCacheTeleme
 import { withSidecarLock, withWriteLock } from './write-lock.js';
 import { FaissStoreAdapter, type EmbeddedDocumentsBatch } from './faiss-store-adapter.js';
 import { HnswIndexAdapter } from './hnsw-index-adapter.js';
+import {
+  deadSourceGuard,
+  isCheckableSource,
+  removeOrphanSidecars,
+} from './deleted-sources.js';
 import type { SearchIndexAdapter } from './search-index-adapter.js';
 import {
   IngestQuarantineSnapshot,
@@ -112,13 +114,69 @@ import {
 } from './ingest-quarantine.js';
 import { IngestSecretDetectedError } from './secret-scanner.js';
 import {
-  collapseRetrievalViewResults,
   isRetrievalViewDocument,
-  shouldKeepForRetrievalViews,
   type RetrievalViewKind,
 } from './retrieval-views.js';
 
+import {
+  MAX_INDEX_UPDATE_FAILURES,
+  cloneIndexUpdateSummary,
+  createNeverRunIndexUpdateSummary,
+  failureSummary,
+  readPersistedIndexUpdateSummaryFile,
+  sanitizeFailureMessage,
+  writePersistedIndexUpdateSummaryFile,
+  type IndexUpdateFailureSummary,
+  type IndexUpdateSummary,
+  type IndexUpdateWarningSummary,
+} from './faiss-index-update-summary.js';
+import {
+  attachNeighborContext,
+  chunkIdentity,
+  documentMatchesReference,
+  normalizeNeighborContextOptions,
+  markSemanticResult,
+  type NeighborContextOptions,
+  type SearchResultDocument,
+} from './faiss-neighbor-context.js';
+import {
+  purgePersistedIndexStore as purgePersistedIndexStoreFiles,
+  purgeStaleKbSidecars,
+  readSemanticBackfillRecord as readSemanticBackfillRecordFile,
+  writeSemanticBackfillDone as writeSemanticBackfillDoneFile,
+  type PersistedStorePurgeReason,
+  type SidecarPurgeReason,
+} from './faiss-sidecar-recovery.js';
+import { resolveFaissStoreForPersistence } from './faiss-persistence.js';
+import { purgeDeletedSourceVectorsFromAdapter } from './faiss-deleted-source-purge.js';
+import {
+  IndexingEmbeddingDeduper,
+  SQ8_TRAINING_SAMPLE_SIZE,
+  buildTrainingVectors,
+} from './faiss-indexing-embeddings.js';
+import {
+  progressiveFetchSizes,
+  retrievalViewFetchMultiplier,
+  shapeSearchResults,
+} from './faiss-search-windows.js';
+
 export { MigrationRefusedError } from './layout-bootstrap.js';
+export {
+  createNeverRunIndexUpdateSummary,
+  type IndexUpdateFailureSummary,
+  type IndexUpdateSummary,
+  type IndexUpdateSummaryStatus,
+  type IndexUpdateWarningCode,
+  type IndexUpdateWarningSummary,
+} from './faiss-index-update-summary.js';
+export {
+  MAX_NEIGHBOR_CONTEXT_CHUNKS,
+  MAX_NEIGHBOR_CONTEXT_WINDOW,
+  type NeighborContextChunk,
+  type NeighborContextOptions,
+  type SearchResultDocument,
+} from './faiss-neighbor-context.js';
+export { progressiveFetchSizes } from './faiss-search-windows.js';
 
 /**
  * RFC 013 §4.7 — atomic write for `model_name.txt`. Per-model file:
@@ -154,90 +212,6 @@ function canonicalProcessFromArgv(): CanonicalProcess {
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_REBUILD_PROGRESS_INTERVAL_FILES = 10;
-
-/**
- * Issue #229 — progressive overfetch sequence for filtered similarity search.
- *
- * The langchain FaissStore wrapper silently drops filter arguments (see PR #73
- * + #53), so KB scope, extension, path-glob, and tag filters all run as
- * post-filters after FAISS returns. Pre-#229 the manager defended against
- * filter starvation by fetching `ntotal` whenever any filter was active — a
- * full-index pass on every scoped query, even when the first 20 hits already
- * satisfied the request.
- *
- * Progressive overfetch swaps the single full pass for a short ladder of
- * increasing windows. The caller iterates `fetchK` values in order, applies
- * the post-filter after each FAISS call, and stops once at least `k` filtered
- * hits exist or FAISS has returned the whole docstore. Worst case still ends
- * at `ntotal` and preserves the #71/#73 correctness guarantee; the common
- * case terminates at the first or second rung.
- *
- * Ladder = `[max(k, 20), 4k, 16k, ntotal]` with duplicates and rungs that
- * meet or exceed `ntotal` collapsed. The floor of 20 keeps very small `k`
- * callers (e.g. `k = 1`) from probing FAISS one item at a time when a single
- * filter would otherwise reject the top hit. The geometric 4× growth caps
- * the number of attempts at four for any realistic `ntotal`.
- */
-export function progressiveFetchSizes(k: number, ntotal: number): number[] {
-  if (ntotal <= 0) return [];
-  const sizes: number[] = [];
-  const candidates = [Math.max(k, 20), k * 4, k * 16];
-  let prev = 0;
-  for (const candidate of candidates) {
-    if (candidate <= prev) continue;
-    if (candidate >= ntotal) break;
-    sizes.push(candidate);
-    prev = candidate;
-  }
-  sizes.push(ntotal);
-  return sizes;
-}
-
-class IndexingEmbeddingDeduper implements EmbeddingsInterface {
-  private readonly vectorsByNormalizedText = new Map<string, number[]>();
-
-  constructor(private readonly delegate: EmbeddingsInterface) {}
-
-  async embedDocuments(texts: string[]): Promise<number[][]> {
-    const normalizedTexts = texts.map(normalizeChunkTextForEmbedding);
-    const missingTexts: string[] = [];
-    const missingSet = new Set<string>();
-
-    for (const normalizedText of normalizedTexts) {
-      if (
-        !this.vectorsByNormalizedText.has(normalizedText) &&
-        !missingSet.has(normalizedText)
-      ) {
-        missingSet.add(normalizedText);
-        missingTexts.push(normalizedText);
-      }
-    }
-
-    if (missingTexts.length > 0) {
-      const vectors = await this.delegate.embedDocuments(missingTexts);
-      if (vectors.length !== missingTexts.length) {
-        throw new Error(
-          `Embedding provider returned ${vectors.length} vector(s) for ${missingTexts.length} document(s)`,
-        );
-      }
-      for (let i = 0; i < missingTexts.length; i += 1) {
-        this.vectorsByNormalizedText.set(missingTexts[i], vectors[i]);
-      }
-    }
-
-    return normalizedTexts.map((normalizedText) => {
-      const vector = this.vectorsByNormalizedText.get(normalizedText);
-      if (vector === undefined) {
-        throw new Error('Missing cached vector for normalized chunk text');
-      }
-      return vector;
-    });
-  }
-
-  async embedQuery(text: string): Promise<number[]> {
-    return this.delegate.embedQuery(text);
-  }
-}
 
 function totalFileCount(
   entries: ReadonlyArray<{ filePaths: readonly string[] }>,
@@ -293,49 +267,6 @@ export interface InitializeOptions {
   allowRebuild?: boolean;
 }
 
-export type IndexUpdateSummaryStatus = 'success' | 'partial' | 'failed' | 'never_run';
-
-export interface IndexUpdateFailureSummary {
-  relative_path: string | null;
-  phase: 'enumeration' | 'load' | 'indexing' | 'save' | 'sidecar' | 'unknown';
-  code: string | null;
-  message: string;
-}
-
-export type IndexUpdateWarningCode =
-  | 'KB_REFRESH_NOT_QUIESCENT'
-  | 'KB_REFRESH_FILE_CHANGED_DURING_SCAN';
-
-export interface IndexUpdateWarningSummary {
-  relative_path: string | null;
-  code: IndexUpdateWarningCode;
-  message: string;
-  mtime_age_ms?: number;
-  quiesce_ms?: number;
-}
-
-export interface IndexUpdateSummary {
-  status: IndexUpdateSummaryStatus;
-  scope: 'global' | string | null;
-  model_id: string | null;
-  started_at: string | null;
-  finished_at: string | null;
-  duration_ms: number | null;
-  files_scanned: number;
-  files_changed: number;
-  files_unchanged: number;
-  files_skipped: number;
-  chunks_attempted: number;
-  chunks_added: number;
-  index_mutated: boolean;
-  saved: boolean;
-  sidecars_written: boolean;
-  warning_count: number;
-  warnings: IndexUpdateWarningSummary[];
-  failure_count: number;
-  failures: IndexUpdateFailureSummary[];
-}
-
 export interface SimilaritySearchTiming {
   embed_query_ms?: number;
   faiss_search_ms?: number;
@@ -359,30 +290,6 @@ export interface SimilaritySearchTiming {
   sidecar_candidates?: number;
 }
 
-export const MAX_NEIGHBOR_CONTEXT_WINDOW = 5;
-export const MAX_NEIGHBOR_CONTEXT_CHUNKS = 50;
-
-export interface NeighborContextOptions {
-  before?: number;
-  after?: number;
-  maxContextChunks?: number;
-}
-
-export interface NeighborContextChunk extends Document {
-  matchType: 'context';
-  semanticMatch: false;
-  contextDirection: 'before' | 'after';
-  contextDistance: number;
-}
-
-export interface SearchResultDocument extends Document {
-  score: number;
-  matchType?: 'semantic';
-  semanticMatch?: true;
-  contextChunks?: NeighborContextChunk[];
-  contextTruncated?: boolean;
-}
-
 export interface SimilaritySearchOptions {
   noCache?: boolean;
   retrievalViews?: RetrievalViewKind[];
@@ -394,186 +301,6 @@ export interface SimilaritySearchOptions {
   knowledgeBaseNames?: readonly string[];
 }
 
-const MAX_INDEX_UPDATE_FAILURES = 10;
-const LAST_INDEX_UPDATE_SUMMARY_FILE = 'last-index-update.json';
-const LAST_INDEX_UPDATE_SUMMARY_SCHEMA_VERSION = 'kb.last-index-update.v1';
-
-export function createNeverRunIndexUpdateSummary(modelId: string | null = null): IndexUpdateSummary {
-  return {
-    status: 'never_run',
-    scope: null,
-    model_id: modelId,
-    started_at: null,
-    finished_at: null,
-    duration_ms: null,
-    files_scanned: 0,
-    files_changed: 0,
-    files_unchanged: 0,
-    files_skipped: 0,
-    chunks_attempted: 0,
-    chunks_added: 0,
-    index_mutated: false,
-    saved: false,
-    sidecars_written: false,
-    warning_count: 0,
-    warnings: [],
-    failure_count: 0,
-    failures: [],
-  };
-}
-
-function cloneIndexUpdateSummary(summary: IndexUpdateSummary): IndexUpdateSummary {
-  return {
-    ...summary,
-    warning_count: summary.warning_count ?? 0,
-    warnings: (summary.warnings ?? []).map((warning) => ({ ...warning })),
-    failures: summary.failures.map((failure) => ({ ...failure })),
-  };
-}
-
-function failureSummary(
-  relativePath: string | null,
-  phase: IndexUpdateFailureSummary['phase'],
-  error: unknown,
-): IndexUpdateFailureSummary {
-  const err = toError(error);
-  const fsError = error as NodeJS.ErrnoException | undefined;
-  const code = fsError?.code;
-  return {
-    relative_path: relativePath,
-    phase,
-    code: typeof code === 'string' ? code : null,
-    message: sanitizeFailureMessage(err.message, relativePath, fsError?.path),
-  };
-}
-
-function sanitizeFailureMessage(
-  message: string,
-  relativePath: string | null,
-  rawPath: string | undefined,
-): string {
-  if (!rawPath || !path.isAbsolute(rawPath)) {
-    return message;
-  }
-  const replacement = relativePath ?? '<path>';
-  return message.split(rawPath).join(replacement);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function stringOrNull(value: unknown): string | null {
-  return typeof value === 'string' ? value : null;
-}
-
-function numberOrDefault(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
-function numberOrNull(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function booleanOrDefault(value: unknown, fallback: boolean): boolean {
-  return typeof value === 'boolean' ? value : fallback;
-}
-
-function parseSummaryStatus(value: unknown): IndexUpdateSummaryStatus | null {
-  if (
-    value === 'success' ||
-    value === 'partial' ||
-    value === 'failed' ||
-    value === 'never_run'
-  ) {
-    return value;
-  }
-  return null;
-}
-
-function parseFailurePhase(value: unknown): IndexUpdateFailureSummary['phase'] {
-  if (
-    value === 'load' ||
-    value === 'enumeration' ||
-    value === 'indexing' ||
-    value === 'save' ||
-    value === 'sidecar' ||
-    value === 'unknown'
-  ) {
-    return value;
-  }
-  return 'unknown';
-}
-
-function parsePersistedIndexUpdateSummary(value: unknown): IndexUpdateSummary | null {
-  const candidate = isRecord(value) && isRecord(value.summary)
-    ? value.summary
-    : value;
-  if (!isRecord(candidate)) return null;
-
-  const status = parseSummaryStatus(candidate.status);
-  if (status === null) return null;
-
-  const modelId = stringOrNull(candidate.model_id);
-  const base = createNeverRunIndexUpdateSummary(modelId);
-  const failures = Array.isArray(candidate.failures)
-    ? candidate.failures
-        .filter(isRecord)
-        .slice(0, MAX_INDEX_UPDATE_FAILURES)
-        .map((failure): IndexUpdateFailureSummary => ({
-          relative_path: stringOrNull(failure.relative_path),
-          phase: parseFailurePhase(failure.phase),
-          code: stringOrNull(failure.code),
-          message: typeof failure.message === 'string' ? failure.message : '',
-        }))
-    : [];
-  const warnings = Array.isArray(candidate.warnings)
-    ? candidate.warnings
-        .filter(isRecord)
-        .map((warning): IndexUpdateWarningSummary | null => {
-          const code = warning.code;
-          if (
-            code !== 'KB_REFRESH_NOT_QUIESCENT' &&
-            code !== 'KB_REFRESH_FILE_CHANGED_DURING_SCAN'
-          ) {
-            return null;
-          }
-          const parsed: IndexUpdateWarningSummary = {
-            relative_path: stringOrNull(warning.relative_path),
-            code,
-            message: typeof warning.message === 'string' ? warning.message : '',
-          };
-          const mtimeAgeMs = numberOrNull(warning.mtime_age_ms);
-          const quiesceMs = numberOrNull(warning.quiesce_ms);
-          if (mtimeAgeMs !== null) parsed.mtime_age_ms = mtimeAgeMs;
-          if (quiesceMs !== null) parsed.quiesce_ms = quiesceMs;
-          return parsed;
-        })
-        .filter((warning): warning is IndexUpdateWarningSummary => warning !== null)
-    : [];
-
-  return {
-    ...base,
-    status,
-    scope: stringOrNull(candidate.scope),
-    started_at: stringOrNull(candidate.started_at),
-    finished_at: stringOrNull(candidate.finished_at),
-    duration_ms: numberOrNull(candidate.duration_ms),
-    files_scanned: numberOrDefault(candidate.files_scanned, base.files_scanned),
-    files_changed: numberOrDefault(candidate.files_changed, base.files_changed),
-    files_unchanged: numberOrDefault(candidate.files_unchanged, base.files_unchanged),
-    files_skipped: numberOrDefault(candidate.files_skipped, base.files_skipped),
-    chunks_attempted: numberOrDefault(candidate.chunks_attempted, base.chunks_attempted),
-    chunks_added: numberOrDefault(candidate.chunks_added, base.chunks_added),
-    index_mutated: booleanOrDefault(candidate.index_mutated, base.index_mutated),
-    saved: booleanOrDefault(candidate.saved, base.saved),
-    sidecars_written: booleanOrDefault(candidate.sidecars_written, base.sidecars_written),
-    warning_count: numberOrDefault(candidate.warning_count, warnings.length),
-    warnings,
-    failure_count: numberOrDefault(candidate.failure_count, failures.length),
-    failures,
-  };
-}
 
 export class FaissIndexManager {
   private faissIndex: SearchIndexAdapter | null = null;
@@ -625,6 +352,13 @@ export class FaissIndexManager {
   // or grows `ntotal` (addEmbeddedDocuments), and either one invalidates it.
   private neighborIdentityCache: { adapter: SearchIndexAdapter; ntotal: number; byKey: Map<string, Document> } | null =
     null;
+  // Tracks the persisted active-index generation (`realpath:ino:mtimeMs:size`)
+  // that `this.faissIndex` was loaded from or last saved as. Before an
+  // incremental `updateIndex()`, a mismatch against disk means another process
+  // (e.g. `kb reindex`) swapped or purged the committed store, so we reload
+  // before mutating instead of overwriting the newer generation with stale
+  // in-memory vectors.
+  private loadedPersistedGeneration: string | null = null;
 
   /**
    * RFC 013 §4.9 file table — preferred form: `new FaissIndexManager({provider, modelName})`
@@ -679,38 +413,11 @@ export class FaissIndexManager {
   static async readPersistedIndexUpdateSummary(
     modelId: string | null,
   ): Promise<IndexUpdateSummary | null> {
-    if (modelId === null) return null;
-    const summaryPath = path.join(modelDir(modelId), LAST_INDEX_UPDATE_SUMMARY_FILE);
-    let raw: string;
-    try {
-      raw = await fsp.readFile(summaryPath, 'utf-8');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return null;
-      logger.warn(
-        `Could not read persisted index update summary for ${modelId}: ${toError(err).message}`,
-      );
-      return null;
-    }
-
-    try {
-      return parsePersistedIndexUpdateSummary(JSON.parse(raw));
-    } catch (err) {
-      logger.warn(
-        `Ignoring malformed persisted index update summary for ${modelId}: ${toError(err).message}`,
-      );
-      return null;
-    }
+    return readPersistedIndexUpdateSummaryFile(modelId);
   }
 
   private async persistIndexUpdateSummary(summary: IndexUpdateSummary): Promise<void> {
-    await fsp.mkdir(this.modelDir, { recursive: true });
-    const summaryPath = path.join(this.modelDir, LAST_INDEX_UPDATE_SUMMARY_FILE);
-    const payload = {
-      schema_version: LAST_INDEX_UPDATE_SUMMARY_SCHEMA_VERSION,
-      summary: cloneIndexUpdateSummary(summary),
-    };
-    await writeFileAtomicDurable(summaryPath, JSON.stringify(payload), { mode: 0o600 });
+    await writePersistedIndexUpdateSummaryFile(this.modelDir, summary);
   }
 
   /** RFC 013 §4.8 — process-global, idempotent layout bootstrap. */
@@ -881,152 +588,21 @@ export class FaissIndexManager {
    * still works for those KBs since `find` does not follow symlinks
    * by default.
    */
-  private async purgeStaleSidecars(
-    reason: 'store_missing' | 'ingest_filter_changed' | 'pending_sidecar_commit',
-  ): Promise<void> {
+  private async purgeStaleSidecars(reason: SidecarPurgeReason): Promise<void> {
     await withSidecarLock(() => this.purgeStaleSidecarsLocked(reason));
   }
 
-  private async purgeStaleSidecarsLocked(
-    reason: 'store_missing' | 'ingest_filter_changed' | 'pending_sidecar_commit',
-  ): Promise<void> {
-    let kbs: string[];
-    try {
-      kbs = await listKnowledgeBases(KNOWLEDGE_BASES_ROOT_DIR);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') return;
-      logger.warn(
-        `Issue #90 sidecar purge: could not list KBs at ${KNOWLEDGE_BASES_ROOT_DIR}: ${(err as Error).message}`,
-      );
-      return;
-    }
-
-    const purged: string[] = [];
-    const skippedSymlinks: string[] = [];
-    for (const kb of kbs) {
-      const kbPath = path.join(KNOWLEDGE_BASES_ROOT_DIR, kb);
-
-      // Codex review P2 — reject symlinked KB entries before recursive rm.
-      // lstat (NOT stat) so we observe the symlink itself, not its target.
-      let kbStat: Awaited<ReturnType<typeof fsp.lstat>>;
-      try {
-        kbStat = await fsp.lstat(kbPath);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') continue;
-        logger.warn(
-          `Issue #90 sidecar purge: lstat failed for ${kbPath}: ${(err as Error).message}`,
-        );
-        continue;
-      }
-      if (kbStat.isSymbolicLink()) {
-        skippedSymlinks.push(kb);
-        continue;
-      }
-      if (!kbStat.isDirectory()) continue;
-
-      const indexDir = path.join(kbPath, '.index');
-      if (!(await pathExists(indexDir))) continue;
-      try {
-        // Keep the user-authored ledgers (feedback + quarantine); only derived
-        // sidecars are stale (#1190).
-        await purgeIndexDirPreservingLedgers(indexDir);
-        purged.push(kb);
-      } catch (err) {
-        logger.warn(
-          `Issue #90 sidecar purge: failed to remove ${indexDir}: ${(err as Error).message}`,
-        );
-      }
-    }
-
-    if (purged.length > 0 && reason === 'store_missing') {
-      logger.warn(
-        `Issue #90: FAISS store for model ${this.modelId} not found on disk but ` +
-          `per-KB hash sidecars existed. Purged stale sidecars for ${purged.length} ` +
-          `knowledge base(s) [${purged.join(', ')}] so the next updateIndex re-embeds. ` +
-          `Common causes: manual removal of $FAISS_INDEX_PATH, partial backup restore, ` +
-          `crash mid-rebuild, or model switch with the prior model's store moved aside.`,
-      );
-    } else if (purged.length > 0 && reason === 'pending_sidecar_commit') {
-      logger.warn(
-        `Pending sidecar commit recovery for model ${this.modelId} purged stale ` +
-          `sidecars for ${purged.length} knowledge base(s) [${purged.join(', ')}] ` +
-          `because the previous process crashed before the FAISS save outcome was confirmed.`,
-      );
-    } else if (purged.length > 0) {
-      logger.warn(
-        `Ingest filter for model ${this.modelId} changed since the last successful index ` +
-          `save. Purged stale sidecars for ${purged.length} knowledge base(s) ` +
-          `[${purged.join(', ')}] so the next updateIndex rebuilds only currently ` +
-          `ingestable files.`,
-      );
-    }
-    // Issue #283 — drop the metadata sidecar too; it indexes the same
-    // (now absent) docstore and would otherwise return stale candidate
-    // ids to the predicate-pushdown fast-path.
-    await deleteMetadataSidecar(this.metadataSidecarPath());
-    this.metadataSidecarCache = null;
-    this.metadataSidecarMissingLogged = false;
-    if (skippedSymlinks.length > 0) {
-      logger.warn(
-        `Issue #90 sidecar purge: skipped ${skippedSymlinks.length} symlinked KB entry(ies) ` +
-          `[${skippedSymlinks.join(', ')}] to avoid path-escape rmrf via $KNOWLEDGE_BASES_ROOT_DIR. ` +
-          `If those KBs need their sidecars cleared, run \`find <kb-target> -type d -name .index -exec rm -rf {} +\` manually.`,
-      );
-    }
+  private async purgeStaleSidecarsLocked(reason: SidecarPurgeReason): Promise<void> {
+    await purgeStaleKbSidecars(this.modelId, reason, async () => {
+      await deleteMetadataSidecar(this.metadataSidecarPath());
+      this.metadataSidecarCache = null;
+      this.metadataSidecarMissingLogged = false;
+    });
   }
 
-  private async purgePersistedIndexStore(
-    reason: 'force_reindex' | 'ingest_filter_changed' | 'pending_sidecar_commit',
-  ): Promise<void> {
-    const removed: string[] = [];
-    let entries: Array<{ name: string }>;
-    try {
-      entries = await fsp.readdir(this.modelDir, { withFileTypes: true });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return;
-      logger.warn(
-        `Could not list persisted index store for ${this.modelId} at ${this.modelDir}: ` +
-          `${(err as Error).message}`,
-      );
-      return;
-    }
-
-    for (const entry of entries) {
-      if (
-        entry.name !== 'index' &&
-        entry.name !== 'faiss.index' &&
-        !/^index\.v\d+$/.test(entry.name)
-      ) {
-        continue;
-      }
-      const target = path.join(this.modelDir, entry.name);
-      try {
-        await fsp.rm(target, { recursive: true, force: true });
-        removed.push(entry.name);
-      } catch (err) {
-        logger.warn(
-          `Could not remove stale persisted index entry ${target}: ${(err as Error).message}`,
-        );
-      }
-    }
-
-    try {
-      await fsp.rm(freshnessManifestPath(this.modelDir), { force: true });
-    } catch (err) {
-      logger.warn(
-        `Could not remove stale freshness manifest for ${this.modelId}: ${(err as Error).message}`,
-      );
-    }
-
-    if (removed.length > 0) {
-      logger.warn(
-        `Removed stale persisted FAISS index for model ${this.modelId} ` +
-          `(${reason}; entries=${removed.join(', ')}).`,
-      );
-    }
+  private async purgePersistedIndexStore(reason: PersistedStorePurgeReason): Promise<void> {
+    await purgePersistedIndexStoreFiles(this.modelDir, this.modelId, reason);
+    this.loadedPersistedGeneration = null;
   }
 
   private async recoverPendingSidecarCommit(): Promise<void> {
@@ -1070,6 +646,21 @@ export class FaissIndexManager {
     await writeSidecarHashes(pending.pending_hash_writes);
     await writeChunkManifests(pending.pending_chunk_manifest_writes);
     await clearPendingSidecarCommitManifest(this.modelDir);
+  }
+
+  /** RFC 023 — see `readSemanticBackfillRecord` in faiss-sidecar-recovery.ts. */
+  private async readSemanticBackfillRecord(): Promise<{
+    kbs: Set<string>;
+    extrasWireVisible: boolean | undefined;
+  }> {
+    return readSemanticBackfillRecordFile(this.modelDir);
+  }
+
+  private async writeSemanticBackfillDone(
+    kbs: ReadonlySet<string>,
+    extrasWireVisible: boolean,
+  ): Promise<void> {
+    await writeSemanticBackfillDoneFile(this.modelDir, kbs, extrasWireVisible);
   }
 
   /**
@@ -1179,14 +770,30 @@ export class FaissIndexManager {
    * `list_models` (model-resolution.ts:detectDowngradeHazard), so no marker
    * file is required — the filesystem is the single source of truth.
    */
+  private async readPersistedGenerationToken(): Promise<string | null> {
+    const activeIndexFilePath = await this.resolveActiveIndexFilePath();
+    if (activeIndexFilePath === null) return null;
+    try {
+      const resolvedPath = await fsp.realpath(activeIndexFilePath);
+      const st = await fsp.stat(resolvedPath);
+      return `${resolvedPath}:${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
+  }
+
   private async loadAtomic(
     opts: { repairCorrupt?: boolean; allowRebuild?: boolean } = {},
   ): Promise<SearchIndexAdapter | null> {
+    // Capture the on-disk generation before loading so a concurrent symlink
+    // swap during an unlocked initialize() still reads as stale on the next
+    // locked updateIndex() and triggers a reload.
+    const generation = await this.readPersistedGenerationToken();
     if (this.indexBackend === 'hnsw') {
       if (this.hnswConfig === null) {
         throw new Error('HNSW index configuration was not initialized');
       }
-      return await loadHnswIndexAtomic({
+      const adapter = await loadHnswIndexAtomic({
         modelDir: this.modelDir,
         modelId: this.modelId,
         config: this.hnswConfig,
@@ -1194,6 +801,8 @@ export class FaissIndexManager {
         repairCorrupt: opts.repairCorrupt,
         allowRebuild: opts.allowRebuild,
       });
+      this.loadedPersistedGeneration = adapter === null ? null : generation;
+      return adapter;
     }
     const store = await loadFaissStoreAtomic({
       modelDir: this.modelDir,
@@ -1204,7 +813,9 @@ export class FaissIndexManager {
       repairCorrupt: opts.repairCorrupt,
       allowRebuild: opts.allowRebuild,
     });
-    return store === null ? null : FaissStoreAdapter.fromStore(store);
+    const adapter = store === null ? null : FaissStoreAdapter.fromStore(store);
+    this.loadedPersistedGeneration = adapter === null ? null : generation;
+    return adapter;
   }
 
   /**
@@ -1250,6 +861,7 @@ export class FaissIndexManager {
       this.metadataSidecarAllowedForLoadedStore = false;
       this.metadataSidecarCache = null;
       this.metadataSidecarMissingLogged = false;
+      this.loadedPersistedGeneration = null;
       return;
     }
     const store = await loadFaissStoreFromVersionDir({
@@ -1265,6 +877,7 @@ export class FaissIndexManager {
     this.metadataSidecarAllowedForLoadedStore = false;
     this.metadataSidecarCache = null;
     this.metadataSidecarMissingLogged = false;
+    this.loadedPersistedGeneration = null;
   }
 
   /**
@@ -1305,6 +918,7 @@ export class FaissIndexManager {
         embeddingCanary,
         onCommitted: opts.onCommitted,
       });
+      this.loadedPersistedGeneration = await this.readPersistedGenerationToken();
       return;
     }
     await saveFaissStoreAtomic({
@@ -1317,28 +931,11 @@ export class FaissIndexManager {
       casRoot: casRootForIndexPath(FAISS_INDEX_PATH),
       onCommitted: opts.onCommitted,
     });
+    this.loadedPersistedGeneration = await this.readPersistedGenerationToken();
   }
 
   private faissStoreForPersistence(): ReturnType<FaissStoreAdapter['getStoreForPersistence']> {
-    const candidate = this.faissIndex as
-      | FaissStoreAdapter
-      | HnswIndexAdapter
-      | ReturnType<FaissStoreAdapter['getStoreForPersistence']>
-      | null;
-    if (candidate instanceof HnswIndexAdapter) {
-      throw new Error('atomicSave called with a HNSW adapter for FAISS index type');
-    }
-    if (candidate instanceof FaissStoreAdapter) {
-      return candidate.getStoreForPersistence();
-    }
-    if (
-      candidate !== null &&
-      typeof candidate === 'object' &&
-      typeof (candidate as { save?: unknown }).save === 'function'
-    ) {
-      return candidate as ReturnType<FaissStoreAdapter['getStoreForPersistence']>;
-    }
-    throw new Error('atomicSave called with a non-FAISS adapter for FAISS index type');
+    return resolveFaissStoreForPersistence(this.faissIndex);
   }
 
   private async addDocumentsToIndex(
@@ -1372,16 +969,21 @@ export class FaissIndexManager {
       batches.push(documentsToAdd.slice(offset, offset + this.indexingBatchSize));
     }
 
+    let twoPhaseProgress = false;
     const emitEmbeddingProgress = async (
       batch: readonly Document[],
       batchIndex: number,
     ): Promise<void> => {
       processedChunks += batch.length;
       if (!opts?.onProgress) return;
+      // Two-phase (SQ8 pre-embed) builds count each chunk once when embedded
+      // and once when inserted, so the bar only reaches 100% after the last
+      // insert.
+      const reportedChunks = twoPhaseProgress ? Math.floor(processedChunks / 2) : processedChunks;
 
       const phaseElapsedMs = Date.now() - embedStartedAtMs;
       const throughputChunksPerSecond = phaseElapsedMs > 0
-        ? processedChunks / (phaseElapsedMs / 1000)
+        ? reportedChunks / (phaseElapsedMs / 1000)
         : null;
       const lastSource = batch[batch.length - 1]?.metadata?.source;
       await opts.onProgress({
@@ -1391,7 +993,7 @@ export class FaissIndexManager {
         modelId: this.modelId,
         phase: 'embed',
         phaseStatus: 'progress',
-        processedChunks,
+        processedChunks: reportedChunks,
         totalChunks: documentsToAdd.length,
         batchIndex,
         batchCount,
@@ -1403,6 +1005,14 @@ export class FaissIndexManager {
         throughputChunksPerSecond: throughputChunksPerSecond ?? undefined,
       });
     };
+
+    // SQ8 learns its value range once, when the index is created. When this
+    // call creates the index and more than one batch follows, embed every batch
+    // first (same pipeline and concurrency as below), then train on a strided
+    // sample of ALL the vectors so later batches are not clipped to batch 1's
+    // range. No extra embedding calls: the sample is drawn from vectors we
+    // already hold. Inserts then run in order from the embedded batches.
+    let sq8TrainingVectors: number[] | undefined;
 
     const insertEmbeddedBatch = async (
       embedded: EmbeddedDocumentsBatch,
@@ -1419,13 +1029,48 @@ export class FaissIndexManager {
           : await FaissStoreAdapter.fromEmbeddedDocuments(
               embedded,
               this.embeddings,
-              { indexType: this.indexType === 'sq8' ? 'sq8' : 'flat' },
+              { indexType: this.indexType === 'sq8' ? 'sq8' : 'flat', trainingVectors: sq8TrainingVectors },
             );
       } else {
         await this.faissIndex.addEmbeddedDocuments(embedded);
       }
       await emitEmbeddingProgress(embedded.documents, batchIndex);
     };
+
+    if (
+      this.faissIndex === null &&
+      this.indexBackend === 'faiss' &&
+      this.indexType === 'sq8' &&
+      batches.length > 1
+    ) {
+      twoPhaseProgress = true;
+      const results: EmbeddedDocumentsBatch[] = new Array(batches.length);
+      let nextBatch = 0;
+      const worker = async (): Promise<void> => {
+        while (nextBatch < batches.length) {
+          const index = nextBatch;
+          nextBatch += 1;
+          try {
+            results[index] = await FaissStoreAdapter.embedDocumentsForIndexing(batches[index], indexingEmbeddings);
+            await emitEmbeddingProgress(batches[index], index + 1);
+          } catch (error) {
+            nextBatch = batches.length; // stop the other workers launching more batches
+            throw error;
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(this.indexingConcurrency, batches.length) }, () => worker()),
+      );
+      sq8TrainingVectors = buildTrainingVectors(
+        results.flatMap((batch) => batch.vectors),
+        SQ8_TRAINING_SAMPLE_SIZE,
+      );
+      for (let i = 0; i < results.length; i += 1) {
+        await insertEmbeddedBatch(results[i], i + 1);
+      }
+      return true;
+    }
 
     if (this.indexingConcurrency <= 1) {
       for (let i = 0; i < batches.length; i += 1) {
@@ -1595,6 +1240,8 @@ export class FaissIndexManager {
       // upgrade and rebuild globally.
       let scopedKnowledgeBase = specificKnowledgeBase;
       let shouldPurgePersistedIndexIfEmpty = false;
+      let rebuildReason: 'ingest_filter_changed' | 'kb_root_changed' | 'deleted_sources' =
+        'ingest_filter_changed';
       if (forceReindex) {
         hadActiveIndexBeforeForce = (await this.resolveActiveIndexFilePath()) !== null;
         markIndexMutated();
@@ -1607,6 +1254,17 @@ export class FaissIndexManager {
               `vectors or drop other KBs).`,
           );
           scopedKnowledgeBase = undefined;
+        }
+      }
+
+      if (!forceReindex) {
+        const diskGeneration = await this.readPersistedGenerationToken();
+        if (diskGeneration !== this.loadedPersistedGeneration) {
+          logger.info(
+            `Persisted index generation changed on disk for model ${this.modelId}; ` +
+              `reloading committed store before incremental update.`,
+          );
+          await this.reloadPersistedIndex();
         }
       }
 
@@ -1623,23 +1281,33 @@ export class FaissIndexManager {
             modelDir: this.modelDir,
             indexMtimeMs: indexStat.mtimeMs,
           });
-          if (freshnessCheck.status === 'filter_mismatch') {
+          if (
+            freshnessCheck.status === 'filter_mismatch' ||
+            freshnessCheck.status === 'root_mismatch'
+          ) {
+            const rootChanged = freshnessCheck.status === 'root_mismatch';
+            rebuildReason = rootChanged ? 'kb_root_changed' : 'ingest_filter_changed';
             markIndexMutated();
             this.faissIndex = null;
             shouldPurgePersistedIndexIfEmpty = true;
             if (scopedKnowledgeBase !== undefined) {
               logger.info(
-                `Ingest filter changed for "${scopedKnowledgeBase}"; upgrading scoped ` +
+                `${rootChanged ? 'Knowledge base root' : 'Ingest filter'} changed for ` +
+                  `"${scopedKnowledgeBase}"; upgrading scoped ` +
                   `refresh to a global rebuild because FAISS vector deletion is unsupported.`,
               );
               scopedKnowledgeBase = undefined;
             }
             logger.info(
-              `Ingest filter changed for model ${this.modelId}; ` +
-                `rebuilding the full FAISS index to avoid stale vectors from files that ` +
-                `are no longer ingestable.`,
+              rootChanged
+                ? `Knowledge base root or model changed for model ${this.modelId}; ` +
+                    `rebuilding the full FAISS index so stored source paths point at ` +
+                    `${KNOWLEDGE_BASES_ROOT_DIR}.`
+                : `Ingest filter changed for model ${this.modelId}; ` +
+                    `rebuilding the full FAISS index to avoid stale vectors from files that ` +
+                    `are no longer ingestable.`,
             );
-            await this.purgeStaleSidecars('ingest_filter_changed');
+            await this.purgeStaleSidecars(rebuildReason);
           } else if (freshnessCheck.status === 'unavailable') {
             logger.warn(
               `Freshness manifest for model ${this.modelId} is missing, unreadable, or ` +
@@ -1754,6 +1422,22 @@ export class FaissIndexManager {
             code: failure.code,
             message: sanitizeFailureMessage(failure.message, relativePath, failure.path),
           });
+        }
+      }
+      // Issue #1401 — a KB whose enumeration failed this run must not be judged
+      // by its (partial) file list: its vectors are neither purged nor its
+      // sidecars removed.
+      const failedKbs = new Set(
+        enumerations.filter((entry) => entry.diagnostics.failure_count > 0).map((entry) => entry.kbName),
+      );
+      // A KB directory with no files and no `.index/` looks like an empty
+      // mountpoint (or a freshly recreated directory), not a KB whose files were
+      // all deleted (that one still holds the sidecars of those files). Its
+      // vectors are kept; the retrieval guard still hides them while it is empty.
+      const purgeExcludedKbs = new Set(failedKbs);
+      for (const entry of enumerations) {
+        if (entry.filePaths.length === 0 && !(await pathExists(path.join(entry.kbPath, '.index')))) {
+          purgeExcludedKbs.add(entry.kbName);
         }
       }
       const knowledgeBaseFiles = enumerations.map((entry) => ({
@@ -1873,6 +1557,7 @@ export class FaissIndexManager {
           scan: IndexableScan;
           success: true;
           documents: Document[];
+          semanticHash: string | undefined;
         }
         | {
           scan: IndexableScan;
@@ -1897,6 +1582,22 @@ export class FaissIndexManager {
       }> = [];
       const indexableScans: IndexableScan[] = [];
       const extractionJobs: IndexableScan[] = [];
+      // RFC 023 — one-time migration state. `semanticBackfillDone` lists the
+      // KBs whose chunk manifests were already checked for a missing
+      // `semantic_sha256`; unchanged markdown files of the other KBs are
+      // read once to stamp it (no re-embed). `semanticBackfillScans` are
+      // those candidates.
+      const semanticRecord = await this.readSemanticBackfillRecord();
+      const semanticBackfillDone = semanticRecord.kbs;
+      // The hashes cover `extras` only when FRONTMATTER_EXTRAS_WIRE_VISIBLE is
+      // on. If the index was last maintained under another value (or the value
+      // is unknown), stored semantic equality is not trusted for this refresh:
+      // changed files take the normal re-embed path, which re-stores `extras`.
+      const semanticFlagMatches =
+        semanticRecord.extrasWireVisible === FRONTMATTER_EXTRAS_WIRE_VISIBLE;
+      const semanticBackfillKbs = new Set<string>();
+      const semanticBackfillScans: IndexableScan[] = [];
+      let semanticBackfillIncomplete = false;
       let requiresFullRebuild = false;
       const successfulIndexedFiles: Array<{ knowledgeBasePath: string; relativePath: string }> = [];
       const fsConcurrency = resolveFsConcurrency();
@@ -1994,6 +1695,61 @@ export class FaissIndexManager {
           }
         },
       );
+      // Files whose chunk manifest is missing are only rebuild-worthy when
+      // vectors for them may already be committed: a stored hash sidecar or a
+      // docstore entry proves prior indexing. A brand-new file has neither, so
+      // its chunks can append without invalidating anything. The docstore set
+      // is built lazily — manifest misses are rare and the scan is O(ntotal)
+      // on first use only.
+      let committedFileKeys: Set<string> | null = null;
+      const fileHasCommittedVectors = (scan: IndexableScan): boolean => {
+        if (!this.faissIndex) return true;
+        if (committedFileKeys === null) {
+          committedFileKeys = new Set<string>();
+          for (const [, document] of this.faissIndex.docstoreEntries()) {
+            const metadata = document.metadata as Record<string, unknown> | undefined;
+            const source = metadata?.source;
+            if (typeof source === 'string' && source.length > 0) {
+              committedFileKeys.add(source);
+            }
+            // relativePath is stored root-relative (kbName/relPath), so it can
+            // disambiguate files whose absolute source moved between runs.
+            const kb = metadata?.knowledgeBase;
+            const rel = metadata?.relativePath;
+            if (typeof kb === 'string' && typeof rel === 'string') {
+              committedFileKeys.add(`${kb}::${rel}`);
+            }
+          }
+        }
+        return (
+          committedFileKeys.has(scan.filePath) ||
+          committedFileKeys.has(
+            `${scan.knowledgeBaseName}::${scan.knowledgeBaseName}/${scan.relativePath}`,
+          )
+        );
+      };
+      // Issue #1401 — true when at least one stored source lives under the
+      // current KB root. A legacy index (no relativePath/knowledgeBase) whose
+      // root was relocated has none, and every file would look vectorless;
+      // healing then would duplicate the whole corpus, so it is skipped.
+      let indexReferencesCurrentRoot: boolean | null = null;
+      const indexIsUnderCurrentRoot = (): boolean => {
+        if (indexReferencesCurrentRoot === null) {
+          indexReferencesCurrentRoot = false;
+          for (const [, document] of this.faissIndex?.docstoreEntries() ?? []) {
+            const source = (document.metadata as Record<string, unknown> | undefined)?.source;
+            if (typeof source === 'string' && isCheckableSource(source)) {
+              indexReferencesCurrentRoot = true;
+              break;
+            }
+          }
+        }
+        return indexReferencesCurrentRoot;
+      };
+      // Issue #1401 — files whose bytes match their sidecar but whose vectors are
+      // missing from the index (restored after a purge, or sidecars that outlived
+      // the vectors) are re-embedded instead of skipped forever.
+      const healPaths = new Set<string>();
       for (const scan of fileScanResults) {
         anyFileProcessed = true;
         runSummary.files_scanned += 1;
@@ -2045,6 +1801,11 @@ export class FaissIndexManager {
           mtimeMs: scan.mtimeMs,
         });
 
+        const isSemanticBackfillKb = !semanticBackfillDone.has(scan.knowledgeBaseName);
+        if (isSemanticBackfillKb && isMarkdownSource(scan.filePath)) {
+          semanticBackfillKbs.add(scan.knowledgeBaseName);
+        }
+
         // If the file is new/changed, or the index itself is absent,
         // process it. The missing-index case must ignore matching sidecars:
         // otherwise a rebuild can silently omit files whose hashes were
@@ -2060,77 +1821,128 @@ export class FaissIndexManager {
               : `File ${scan.filePath} has changed. Updating index...`,
           );
           extractionJobs.push(scan);
+        } else if (
+          this.faissIndex !== null &&
+          scan.storedHash !== null &&
+          !fileHasCommittedVectors(scan) &&
+          indexIsUnderCurrentRoot() &&
+          ((await readChunkManifest(scan.chunkManifestPath))?.chunks.length ?? 0) > 0
+        ) {
+          healPaths.add(scan.filePath);
+          runSummary.files_changed += 1;
+          logger.info(
+            `File ${scan.filePath} is unchanged but has no vectors in the index. Re-embedding it...`,
+          );
+          extractionJobs.push(scan);
         } else {
           await recordQuarantineSuccess(scan.knowledgeBasePath, scan.relativePath);
           runSummary.files_unchanged += 1;
           logger.debug(`File ${scan.filePath} unchanged, skipping.`);
+          if (isSemanticBackfillKb && isMarkdownSource(scan.filePath)) {
+            semanticBackfillScans.push(scan);
+          }
           await reportLoadProgress(scan.filePath);
         }
       }
+
+      // RFC 023 — semantic pre-check. A markdown file whose bytes changed may
+      // still be semantically identical (only frontmatter that never reaches
+      // the stored chunks changed). Compare against the semantic hash stored
+      // in its previous chunk manifest; on a match skip chunking/embedding and
+      // only advance the byte hash + manifest. Anything uncertain (no previous
+      // semantic hash, manifest out of step with the byte sidecar, load or
+      // parse failure) falls through to the normal re-embed path.
+      const semanticPrecheck = new Map<string, { content: string }>();
+      let extractionQueue: IndexableScan[] = extractionJobs;
+      if (semanticFlagMatches && !rebuildFromEmptyIndex && !forceReindex && extractionJobs.length > 0) {
+        const skipped = new Set<string>();
+        await mapBounded(extractionJobs, fsConcurrency, async (scan) => {
+          if (!isMarkdownSource(scan.filePath) || scan.storedHash === null || healPaths.has(scan.filePath)) return;
+          const previous = await readChunkManifest(scan.chunkManifestPath).catch(() => null);
+          if (
+            previous === null ||
+            previous.semantic_sha256 === undefined ||
+            previous.source_sha256 !== scan.storedHash
+          ) {
+            return;
+          }
+          let content: string;
+          try {
+            content = await loadFile(scan.filePath);
+          } catch {
+            return; // the extraction pass reports the load failure
+          }
+          if ((await stillMatchesScan(scan)) !== null) return; // extraction pass defers it
+          const semanticHash = computeSemanticSourceHash(
+            scan.filePath,
+            content,
+            scan.knowledgeBaseName,
+          );
+          if (semanticHash !== undefined && semanticHash === previous.semantic_sha256) {
+            skipped.add(scan.filePath);
+            metadataOnlyFileUpdates.push({
+              knowledgeBasePath: scan.knowledgeBasePath,
+              relativePath: scan.relativePath,
+              filePath: scan.filePath,
+              indexFilePath: scan.indexFilePath,
+              chunkManifestPath: scan.chunkManifestPath,
+              fileHash: scan.fileHash,
+              manifest: { ...previous, source_sha256: scan.fileHash, semantic_sha256: semanticHash },
+            });
+            return;
+          }
+          semanticPrecheck.set(scan.filePath, { content });
+        });
+        if (skipped.size > 0) {
+          extractionQueue = extractionJobs.filter((scan) => !skipped.has(scan.filePath));
+          runSummary.files_changed -= skipped.size;
+          runSummary.files_unchanged += skipped.size;
+          logger.info(
+            `RFC 023: ${skipped.size} file(s) changed only in frontmatter that never reaches the ` +
+              `index; skipping re-chunk/re-embed and refreshing their hashes.`,
+          );
+          for (const scan of extractionJobs) {
+            if (skipped.has(scan.filePath)) await reportLoadProgress(scan.filePath);
+          }
+        }
+      }
       const extractionResults = await mapBounded(
-        extractionJobs,
+        extractionQueue,
         fsConcurrency,
         async (scan): Promise<ExtractionResult> => {
           // Issue #46 — extension-routed loader. `.pdf` runs through
           // pdf-parse, `.html`/`.htm` through html-to-text, anything else
           // (including operator-supplied INGEST_EXTRA_EXTENSIONS like
           // `.json` or `.csv`) reads as UTF-8.
+          const prechecked = semanticPrecheck.get(scan.filePath);
+          semanticPrecheck.delete(scan.filePath);
           let content = '';
-          try {
-            content = await loadFile(scan.filePath);
-          } catch (error: unknown) {
-            return { scan, success: false, phase: 'load', error };
-          }
-          const loadWarning = await stillMatchesScan(scan);
-          if (loadWarning !== null) {
-            return { scan, success: false, phase: 'deferred', warning: loadWarning };
+          if (prechecked !== undefined) {
+            content = prechecked.content;
+          } else {
+            try {
+              content = await loadFile(scan.filePath);
+            } catch (error: unknown) {
+              return { scan, success: false, phase: 'load', error };
+            }
+            const loadWarning = await stillMatchesScan(scan);
+            if (loadWarning !== null) {
+              return { scan, success: false, phase: 'deferred', warning: loadWarning };
+            }
           }
 
           try {
-            const documents = await buildChunkDocuments(
+            const { documents, semanticHash } = await buildChunkDocumentsWithSemanticHash(
               scan.filePath,
               content,
               scan.knowledgeBaseName,
             );
-            return { scan, success: true, documents };
+            return { scan, success: true, documents, semanticHash };
           } catch (error: unknown) {
             return { scan, success: false, phase: 'indexing', error };
           }
         },
       );
-      // Files whose chunk manifest is missing are only rebuild-worthy when
-      // vectors for them may already be committed: a stored hash sidecar or a
-      // docstore entry proves prior indexing. A brand-new file has neither, so
-      // its chunks can append without invalidating anything. The docstore set
-      // is built lazily — manifest misses are rare and the scan is O(ntotal)
-      // on first use only.
-      let committedFileKeys: Set<string> | null = null;
-      const fileHasCommittedVectors = (scan: IndexableScan): boolean => {
-        if (!this.faissIndex) return true;
-        if (committedFileKeys === null) {
-          committedFileKeys = new Set<string>();
-          for (const [, document] of this.faissIndex.docstoreEntries()) {
-            const metadata = document.metadata as Record<string, unknown> | undefined;
-            const source = metadata?.source;
-            if (typeof source === 'string' && source.length > 0) {
-              committedFileKeys.add(source);
-            }
-            // relativePath is stored root-relative (kbName/relPath), so it can
-            // disambiguate files whose absolute source moved between runs.
-            const kb = metadata?.knowledgeBase;
-            const rel = metadata?.relativePath;
-            if (typeof kb === 'string' && typeof rel === 'string') {
-              committedFileKeys.add(`${kb}::${rel}`);
-            }
-          }
-        }
-        return (
-          committedFileKeys.has(scan.filePath) ||
-          committedFileKeys.has(
-            `${scan.knowledgeBaseName}::${scan.knowledgeBaseName}/${scan.relativePath}`,
-          )
-        );
-      };
       for (const result of extractionResults) {
         const { scan } = result;
         if (!result.success) {
@@ -2161,9 +1973,9 @@ export class FaissIndexManager {
         runSummary.chunks_attempted += documentsToAdd.length;
 
         if (documentsToAdd.length > 0) {
-          const nextManifest = buildChunkManifest(documentsToAdd, scan.fileHash);
+          const nextManifest = buildChunkManifest(documentsToAdd, scan.fileHash, result.semanticHash);
           let documentsForIndex = documentsToAdd;
-          if (!rebuildFromEmptyIndex && !forceReindex) {
+          if (!rebuildFromEmptyIndex && !forceReindex && !healPaths.has(scan.filePath)) {
             const previousManifest = await readChunkManifest(scan.chunkManifestPath);
             if (previousManifest === null) {
               if (scan.storedHash !== null || fileHasCommittedVectors(scan)) {
@@ -2220,7 +2032,20 @@ export class FaissIndexManager {
             }
           }
         } else {
-          if (!rebuildFromEmptyIndex && !forceReindex) {
+          if (healPaths.has(scan.filePath)) {
+            // Healed file that now yields no chunks: record the empty manifest
+            // so the next refresh does not re-chunk it again.
+            metadataOnlyFileUpdates.push({
+              knowledgeBasePath: scan.knowledgeBasePath,
+              relativePath: scan.relativePath,
+              filePath: scan.filePath,
+              indexFilePath: scan.indexFilePath,
+              chunkManifestPath: scan.chunkManifestPath,
+              fileHash: scan.fileHash,
+              manifest: buildChunkManifest([], scan.fileHash, result.semanticHash),
+            });
+          }
+          if (!rebuildFromEmptyIndex && !forceReindex && !healPaths.has(scan.filePath)) {
             const previousManifest = await readChunkManifest(scan.chunkManifestPath);
             const hadCommittedVectors =
               previousManifest !== null
@@ -2237,6 +2062,69 @@ export class FaissIndexManager {
           logger.debug(`No documents generated from ${scan.filePath}. Skipping index update.`);
         }
         await reportLoadProgress(scan.filePath);
+      }
+      // RFC 023 migration — stamp `semantic_sha256` onto manifests written
+      // before it existed. The file is unchanged (byte hash matches), so this
+      // only rewrites the small manifest; nothing is re-chunked or re-embedded.
+      // A full rebuild rewrites every manifest anyway, so skip it then.
+      // With contextual retrieval on, stored metadataHash includes the preface,
+      // which cannot be reproduced without the LLM, so stored metadata cannot
+      // be verified: record no hash (each file re-embeds once on its first real
+      // change, as before RFC 023).
+      if (!requiresFullRebuild && semanticBackfillScans.length > 0 && !isContextualRetrievalEnabled()) {
+        await mapBounded(semanticBackfillScans, fsConcurrency, async (scan) => {
+          try {
+            const previous = await readChunkManifest(scan.chunkManifestPath);
+            if (
+              previous === null ||
+              previous.semantic_sha256 !== undefined ||
+              previous.source_sha256 !== scan.fileHash
+            ) {
+              return;
+            }
+            const content = await loadFile(scan.filePath);
+            if ((await stillMatchesScan(scan)) !== null) {
+              semanticBackfillIncomplete = true;
+              return;
+            }
+            // The stored chunks were built from the file and settings of the
+            // time they were indexed, which may differ from today's (e.g. a
+            // changed KB_CHUNK_SIZE). Only claim today's semantic hash for them
+            // if re-chunking today (no embedding, no LLM, no secret scan)
+            // reproduces the stored chunks; otherwise leave the field absent so
+            // the next real change re-embeds as before.
+            const rebuilt = await buildChunkDocumentsWithSemanticHash(
+              scan.filePath,
+              content,
+              scan.knowledgeBaseName,
+              { generateContextualPrefaces: false, enforceSecretScan: false },
+            );
+            if (rebuilt.semanticHash === undefined) return; // malformed/oversized: stays on the byte hash
+            const rebuiltManifest = buildChunkManifest(rebuilt.documents, scan.fileHash);
+            const sameChunks =
+              rebuiltManifest.chunks.length === previous.chunks.length &&
+              rebuiltManifest.chunks.every((chunk, i) => {
+                const stored = previous.chunks[i];
+                return (
+                  chunk.chunkIndex === stored.chunkIndex &&
+                  chunk.textHash === stored.textHash &&
+                  chunk.metadataHash === stored.metadataHash
+                );
+              });
+            if (!sameChunks) return;
+            metadataOnlyFileUpdates.push({
+              knowledgeBasePath: scan.knowledgeBasePath,
+              relativePath: scan.relativePath,
+              filePath: scan.filePath,
+              indexFilePath: scan.indexFilePath,
+              chunkManifestPath: scan.chunkManifestPath,
+              fileHash: scan.fileHash,
+              manifest: { ...previous, semantic_sha256: rebuilt.semanticHash },
+            });
+          } catch {
+            semanticBackfillIncomplete = true;
+          }
+        });
       }
       if (
         forceReindex &&
@@ -2319,12 +2207,14 @@ export class FaissIndexManager {
           }
 
           let documents: Document[];
+          let rebuildSemanticHash: string | undefined;
           try {
-            documents = await buildChunkDocuments(
-              scan.filePath,
-              content,
-              scan.knowledgeBaseName,
-            );
+            ({ documents, semanticHash: rebuildSemanticHash } =
+              await buildChunkDocumentsWithSemanticHash(
+                scan.filePath,
+                content,
+                scan.knowledgeBaseName,
+              ));
           } catch (error: unknown) {
             logger.warn(`Quarantining rebuild chunking failure for ${scan.filePath}:`, toError(error));
             runSummary.files_skipped += 1;
@@ -2353,7 +2243,7 @@ export class FaissIndexManager {
             chunkManifestPath: scan.chunkManifestPath,
             fileHash: scan.fileHash,
             documents,
-            manifest: buildChunkManifest(documents, scan.fileHash),
+            manifest: buildChunkManifest(documents, scan.fileHash, rebuildSemanticHash),
           });
         }
         if (
@@ -2370,6 +2260,18 @@ export class FaissIndexManager {
               'the existing persisted index remains active and a later refresh will retry.',
           );
         }
+      }
+      // Issue #1401 — drop the vectors of sources whose file is gone. Runs
+      // before inserts so deletions compact the index first. A full rebuild
+      // above already re-embedded only files that exist, so `faissIndex` is
+      // fresh (or null) there and there is nothing to remove.
+      let purgedDeletedChunks = 0;
+      if (!forceReindex && this.faissIndex !== null) {
+        purgedDeletedChunks = await this.purgeDeletedSourceVectors(
+          scopedKnowledgeBase,
+          markIndexMutated,
+          purgeExcludedKbs,
+        );
       }
       const documentsToAdd = changedFileDocuments.flatMap((entry) => entry.documents);
       let addedChangedDocuments = false;
@@ -2414,6 +2316,18 @@ export class FaissIndexManager {
           logger.debug(`Index updated in-memory for ${entry.filePath}.`);
           processedFiles += 1;
           await reportProgress(entry.filePath);
+        }
+      }
+      if (purgedDeletedChunks > 0 && this.faissIndex !== null) {
+        if (this.faissIndex.totalVectors() === 0) {
+          // Every vector belonged to a deleted source: there is nothing left
+          // to save, so drop the persisted store like an emptied rebuild.
+          this.faissIndex = null;
+          shouldPurgePersistedIndexIfEmpty = true;
+          rebuildReason = 'deleted_sources';
+        } else {
+          indexMutated = true;
+          runSummary.index_mutated = true;
         }
       }
       for (const entry of metadataOnlyFileUpdates) {
@@ -2493,12 +2407,10 @@ export class FaissIndexManager {
               }
             }
             let documents: Document[];
+            let fallbackSemanticHash: string | undefined;
             try {
-              documents = await buildChunkDocuments(
-                filePath,
-                content,
-                knowledgeBaseName,
-              );
+              ({ documents, semanticHash: fallbackSemanticHash } =
+                await buildChunkDocumentsWithSemanticHash(filePath, content, knowledgeBaseName));
             } catch (error: unknown) {
               if (!loaderFailurePaths.has(filePath)) {
                 runSummary.files_skipped += 1;
@@ -2528,7 +2440,11 @@ export class FaissIndexManager {
                 chunkManifestPath: `${indexFilePath}.chunks.json`,
                 fileHash,
                 documents,
-                manifest: buildChunkManifest(documents, fileHash ?? '0'.repeat(64)),
+                manifest: buildChunkManifest(
+                  documents,
+                  fileHash ?? '0'.repeat(64),
+                  fallbackSemanticHash,
+                ),
               });
             }
           }
@@ -2731,12 +2647,66 @@ export class FaissIndexManager {
           throw sidecarError;
         }
       }
+      // Issue #1401 — sidecars and chunk manifests of deleted sources go only
+      // after the index no longer holds their vectors (saved above). A crash
+      // before this point leaves orphan sidecars that the next refresh removes
+      // here, so the purge always converges.
+      // A sidecar survives while its source still has vectors in the index.
+      let indexedSources: Set<string> | null = null;
+      const isIndexed = (source: string): boolean => {
+        if (indexedSources === null) {
+          indexedSources = new Set<string>();
+          for (const [, doc] of this.faissIndex?.docstoreEntries() ?? []) {
+            const src = (doc.metadata as Record<string, unknown> | undefined)?.source;
+            if (typeof src === 'string') indexedSources.add(src);
+          }
+        }
+        return indexedSources.has(source);
+      };
+      await mapBounded(
+        knowledgeBaseFiles.filter(({ knowledgeBaseName }) => !failedKbs.has(knowledgeBaseName)),
+        fsConcurrency,
+        async ({ knowledgeBasePath }) => {
+          try {
+            const removedSidecars = await removeOrphanSidecars(knowledgeBasePath, isIndexed);
+            if (removedSidecars.length > 0) {
+              logger.info(
+                `Removed ${removedSidecars.length} orphan sidecar(s) of deleted sources under ` +
+                  `${knowledgeBasePath}.`,
+              );
+            }
+          } catch (orphanError: unknown) {
+            logger.warn(
+              `Could not remove orphan sidecars under ${knowledgeBasePath}: ` +
+                `${toError(orphanError).message}`,
+            );
+          }
+        },
+      );
+      if (
+        (semanticBackfillKbs.size > 0 || !semanticFlagMatches) &&
+        !semanticBackfillIncomplete &&
+        deferredNonQuiescentPaths.size === 0 &&
+        this.faissIndex !== null
+      ) {
+        try {
+          await this.writeSemanticBackfillDone(
+            new Set([...semanticBackfillDone, ...semanticBackfillKbs]),
+            FRONTMATTER_EXTRAS_WIRE_VISIBLE,
+          );
+        } catch (backfillMarkError: unknown) {
+          logger.warn(
+            `RFC 023: could not record semantic-hash backfill for ${this.modelId}: ` +
+              `${toError(backfillMarkError).message}; it will be retried on the next refresh.`,
+          );
+        }
+      }
       try {
         const manifestStartedAtMs = Date.now();
         const activeIndexFilePath = await this.resolveActiveIndexFilePath();
         if (this.faissIndex === null && shouldPurgePersistedIndexIfEmpty) {
           await this.purgePersistedIndexStore(
-            forceReindex ? 'force_reindex' : 'ingest_filter_changed',
+            forceReindex ? 'force_reindex' : rebuildReason,
           );
         } else if (activeIndexFilePath !== null) {
           // Issue #1345 — write the freshness record even when the run had
@@ -2822,6 +2792,32 @@ export class FaissIndexManager {
   }
 
   /**
+   * Issue #1401 — remove the vectors (and docstore entries) of every indexed
+   * source whose file no longer exists, without re-embedding the survivors.
+   * `scopedKnowledgeBase` limits the check to one KB's chunks. Mutates the
+   * in-memory adapter only; the caller saves it. Returns chunks removed.
+   */
+  private async purgeDeletedSourceVectors(
+    scopedKnowledgeBase: string | undefined,
+    markIndexMutated: () => void,
+    excludeKbs: ReadonlySet<string>,
+  ): Promise<number> {
+    const removed = await purgeDeletedSourceVectorsFromAdapter(this.faissIndex, this.modelId, {
+      scopedKnowledgeBase,
+      markIndexMutated,
+      excludeKbs,
+    });
+    if (removed > 0) {
+      // In-place deletion breaks the append-only assumption behind caches keyed
+      // on (adapter, ntotal): a delete + add of equal chunk count keeps both unchanged.
+      this.hasViewDocumentsCache = null;
+      this.neighborIdentityCache = null;
+      this.metadataSidecarCache = null;
+    }
+    return removed;
+  }
+
+  /**
    * Performs a similarity search and returns the results with their similarity scores.
    * When `knowledgeBaseName` is provided, results are scoped to documents whose `source`
    * metadata lives under that KB directory; otherwise all KBs are searched.
@@ -2893,55 +2889,79 @@ export class FaissIndexManager {
       return queryEmbeddingLookup;
     };
 
+    // Issue #1401 — `rawRowCount` keeps the pre-filter row count so "FAISS
+    // returned fewer rows than asked" still means the index is exhausted, not
+    // that filtering removed rows.
+    let rawRowCount = 0;
+    let droppedDeadRows = false;
     const runFaissSearch = async (
       fetchK: number,
     ): Promise<Array<[Document, number]>> => {
-      return this.faissIndex!.similaritySearchUsingBestPath({
+      const rows = await this.faissIndex!.similaritySearchUsingBestPath({
         query,
         k: fetchK,
         timing,
         getQueryEmbedding,
       });
+      rawRowCount = rows.length;
+      return rows;
     };
     const ntotal = this.faissIndex.totalVectors();
     const hasViewDocuments = this.hasRetrievalViewDocuments();
-    const viewFetchMultiplier = opts.retrievalViews !== undefined && opts.retrievalViews.length > 0
-      ? Math.max(4, opts.retrievalViews.length + 1)
-      : (hasViewDocuments ? 4 : 1);
+    const viewFetchMultiplier = retrievalViewFetchMultiplier(opts.retrievalViews, hasViewDocuments);
     const searchK = Math.min(ntotal, Math.max(k, k * viewFetchMultiplier));
-    const shapeResults = (rows: ScoredDocument[]): SearchResultDocument[] => {
-      const viewFiltered = rows
-        .filter(([doc]) => shouldKeepForRetrievalViews(doc, opts.retrievalViews))
-        .map(([doc, score]) => ({ ...doc, score }));
-      const shaped = opts.retrievalViews !== undefined && opts.retrievalViews.length > 0
-        ? collapseRetrievalViewResults(viewFiltered)
-        : viewFiltered;
-      return shaped.slice(0, k);
+    // Score/scope/metadata post-filter first, THEN the deleted-source guard: it
+    // only stats rows that would otherwise be returned, in rank order, until
+    // `searchK` verified-live rows are found or its stat budget runs out. Running
+    // it on raw rows would let out-of-scope rows burn the budget and starve a
+    // scoped search that has no deletions at all.
+    // Rows kept by the score/scope/metadata filters, before the guard (telemetry).
+    let candidateCount = 0;
+    const applyFilters = async (
+      rows: Array<[Document, number]>,
+    ): Promise<ScoredDocument[]> => {
+      const candidates = postFilter.apply(rows);
+      candidateCount = candidates.length;
+      const guarded = await deadSourceGuard.filterLiveRows(
+        candidates,
+        searchK,
+        (row) => row[0].metadata?.source,
+      );
+      if (guarded.dropped) droppedDeadRows = true;
+      return guarded.rows;
     };
+    const shapeResults = (rows: ScoredDocument[]): SearchResultDocument[] =>
+      shapeSearchResults(rows, k, opts.retrievalViews);
     const hasViewFiltering = hasViewDocuments || (opts.retrievalViews !== undefined && opts.retrievalViews.length > 0);
 
     if (!postFilter.requiresOverfetch) {
       // No scope or metadata filter — FAISS top-k is already the final result
       // set (threshold is a cheap drop-in post-filter). One call.
-      const fetchSizes = hasViewFiltering ? progressiveFetchSizes(k, ntotal) : [k];
+      let fetchSizes = hasViewFiltering ? progressiveFetchSizes(k, ntotal) : [k];
       let lastFetchK = k;
       let cumulativePostFilterMs = 0;
       let filtered: ScoredDocument[] = [];
       let shaped: SearchResultDocument[] = [];
-      for (const fetchK of fetchSizes) {
+      for (let rung = 0; rung < fetchSizes.length; rung += 1) {
+        const fetchK = fetchSizes[rung];
         lastFetchK = fetchK;
         const resultsWithScore = await runFaissSearch(fetchK);
         const postFilterStartedAt = Date.now();
-        filtered = postFilter.apply(resultsWithScore);
+        filtered = await applyFilters(resultsWithScore);
         cumulativePostFilterMs += Date.now() - postFilterStartedAt;
         shaped = shapeResults(filtered);
         if (shaped.length >= k) break;
-        if (resultsWithScore.length < fetchK) break;
+        if (rawRowCount < fetchK) break;
+        if (droppedDeadRows && rung === fetchSizes.length - 1) {
+          // Deleted-source rows consumed top-k slots; widen the window so live
+          // documents ranked just below them still fill the result.
+          fetchSizes = [...fetchSizes, ...progressiveFetchSizes(k, ntotal).filter((size) => size > fetchK)];
+        }
       }
       if (timing) {
         timing.fetch_k = lastFetchK;
         timing.post_filter_ms = cumulativePostFilterMs;
-        timing.post_filter_kept = filtered.length;
+        timing.post_filter_kept = candidateCount;
         timing.total_ms = Date.now() - totalStartedAt;
       }
       return shaped;
@@ -2992,17 +3012,17 @@ export class FaissIndexManager {
       if (fastFetchK !== null) {
         const resultsWithScore = await runFaissSearch(fastFetchK);
         const postFilterStartedAt = Date.now();
-        filtered = postFilter.apply(resultsWithScore);
+        filtered = await applyFilters(resultsWithScore);
         cumulativePostFilterMs += Date.now() - postFilterStartedAt;
         const shaped = shapeResults(filtered);
         const fastPathSatisfied =
           (hasViewFiltering ? shaped.length >= k : filtered.length >= searchK) ||
-          resultsWithScore.length < fastFetchK;
+          rawRowCount < fastFetchK;
         if (fastPathSatisfied) {
           if (timing) {
             timing.fetch_k = fastFetchK;
             timing.post_filter_ms = cumulativePostFilterMs;
-            timing.post_filter_kept = filtered.length;
+            timing.post_filter_kept = candidateCount;
             timing.sidecar_fast_path = 'hit';
             timing.total_ms = Date.now() - totalStartedAt;
           }
@@ -3028,16 +3048,16 @@ export class FaissIndexManager {
       lastFetchK = fetchK;
       const resultsWithScore = await runFaissSearch(fetchK);
       const postFilterStartedAt = Date.now();
-      filtered = postFilter.apply(resultsWithScore);
+      filtered = await applyFilters(resultsWithScore);
       cumulativePostFilterMs += Date.now() - postFilterStartedAt;
       shaped = shapeResults(filtered);
       if (hasViewFiltering ? shaped.length >= k : filtered.length >= searchK) break;
-      if (resultsWithScore.length < fetchK) break;
+      if (rawRowCount < fetchK) break;
     }
     if (timing) {
       timing.fetch_k = lastFetchK;
       timing.post_filter_ms = cumulativePostFilterMs;
-      timing.post_filter_kept = filtered.length;
+      timing.post_filter_kept = candidateCount;
       timing.total_ms = Date.now() - totalStartedAt;
     }
 
@@ -3060,57 +3080,7 @@ export class FaissIndexManager {
       return results.map(markSemanticResult);
     }
 
-    const byKey = this.getNeighborIdentityMap(adapter);
-
-    const semanticKeys = new Set<string>();
-    for (const result of results) {
-      const identity = chunkIdentity(result);
-      if (identity) semanticKeys.add(identity.key);
-    }
-
-    const usedContextKeys = new Set<string>();
-    let contextCount = 0;
-    let capReached = false;
-
-    return results.map((result) => {
-      const semantic = markSemanticResult(result);
-      const identity = chunkIdentity(result);
-      if (!identity) return semantic;
-
-      const contextChunks: NeighborContextChunk[] = [];
-      const addContext = (chunkIndex: number, direction: 'before' | 'after'): void => {
-        const key = chunkKey(identity.knowledgeBase, identity.source, chunkIndex);
-        if (semanticKeys.has(key) || usedContextKeys.has(key)) return;
-        const doc = byKey.get(key);
-        if (!doc) return;
-        if (contextCount >= normalized.maxContextChunks) {
-          capReached = true;
-          return;
-        }
-        usedContextKeys.add(key);
-        contextCount += 1;
-        contextChunks.push({
-          ...doc,
-          matchType: 'context',
-          semanticMatch: false,
-          contextDirection: direction,
-          contextDistance: Math.abs(chunkIndex - identity.chunkIndex),
-        });
-      };
-
-      for (let i = normalized.before; i >= 1; i -= 1) {
-        addContext(identity.chunkIndex - i, 'before');
-      }
-      for (let i = 1; i <= normalized.after; i += 1) {
-        addContext(identity.chunkIndex + i, 'after');
-      }
-
-      return {
-        ...semantic,
-        ...(contextChunks.length > 0 ? { contextChunks } : {}),
-        ...(capReached ? { contextTruncated: true } : {}),
-      };
-    });
+    return attachNeighborContext(results, normalized, this.getNeighborIdentityMap(adapter));
   }
 
   findChunkByReference(reference: ChunkReference): Document | null {
@@ -3215,116 +3185,4 @@ export class FaissIndexManager {
   async resolveActiveIndexFilePath(): Promise<string | null> {
     return resolveActiveIndexFilePathFromLayout(this.modelDir, this.indexBackend);
   }
-}
-
-function normalizeNeighborContextOptions(options: NeighborContextOptions): Required<NeighborContextOptions> {
-  return {
-    before: normalizeContextCount(options.before ?? 0, 'before'),
-    after: normalizeContextCount(options.after ?? 0, 'after'),
-    maxContextChunks: normalizeMaxContextChunks(options.maxContextChunks ?? MAX_NEIGHBOR_CONTEXT_CHUNKS),
-  };
-}
-
-function normalizeContextCount(value: number, name: string): number {
-  if (!Number.isInteger(value) || value < 0 || value > MAX_NEIGHBOR_CONTEXT_WINDOW) {
-    throw new KBError(
-      'VALIDATION',
-      `neighbor context ${name} must be an integer between 0 and ${MAX_NEIGHBOR_CONTEXT_WINDOW}`,
-    );
-  }
-  return value;
-}
-
-function normalizeMaxContextChunks(value: number): number {
-  if (!Number.isInteger(value) || value < 0 || value > MAX_NEIGHBOR_CONTEXT_CHUNKS) {
-    throw new KBError(
-      'VALIDATION',
-      `neighbor context maxContextChunks must be an integer between 0 and ${MAX_NEIGHBOR_CONTEXT_CHUNKS}`,
-    );
-  }
-  return value;
-}
-
-function markSemanticResult(result: SearchResultDocument): SearchResultDocument {
-  return {
-    ...result,
-    matchType: 'semantic',
-    semanticMatch: true,
-  };
-}
-
-function chunkIdentity(doc: Document): {
-  key: string;
-  knowledgeBase: string;
-  source: string;
-  chunkIndex: number;
-} | null {
-  const metadata = doc.metadata as Record<string, unknown> | undefined;
-  if (!metadata) return null;
-  const sourceValue = metadata.source ?? metadata.relativePath;
-  if (typeof sourceValue !== 'string' || sourceValue.length === 0) return null;
-  const chunkIndexValue = metadata.chunkIndex ?? metadata.chunk_index;
-  if (!Number.isInteger(chunkIndexValue)) return null;
-  const knowledgeBase = typeof metadata.knowledgeBase === 'string' ? metadata.knowledgeBase : '';
-  const source = sourceValue;
-  const chunkIndex = chunkIndexValue as number;
-  return {
-    key: chunkKey(knowledgeBase, source, chunkIndex),
-    knowledgeBase,
-    source,
-    chunkIndex,
-  };
-}
-
-function chunkKey(knowledgeBase: string, source: string, chunkIndex: number): string {
-  return `${knowledgeBase}\u0000${source}\u0000${chunkIndex}`;
-}
-
-function documentMatchesReference(doc: Document, reference: ChunkReference): boolean {
-  const metadata = doc.metadata as Record<string, unknown> | undefined;
-  if (!metadata) return false;
-  const citation = buildChunkCitation(metadata, 'none');
-  if (citation !== null) {
-    try {
-      const docReference = parseChunkReference(citation.chunk_id);
-      if (!sameReferencePath(docReference, reference)) return false;
-      if (reference.chunkIndex !== undefined) {
-        return docReference.chunkIndex === reference.chunkIndex;
-      }
-      if (reference.lineFrom !== undefined) {
-        return docReference.lineFrom === reference.lineFrom
-          && docReference.lineTo === reference.lineTo;
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  if (reference.lineFrom !== undefined || reference.chunkIndex !== undefined) {
-    return false;
-  }
-  // Some resource-style handles point at a whole document rather than a
-  // concrete chunk range. In that case, fall back to the indexed metadata path
-  // and return the first chunk for that document instead of guessing a range.
-  return metadataPathMatchesReference(metadata, reference);
-}
-
-function sameReferencePath(a: ChunkReference, b: ChunkReference): boolean {
-  return a.knowledgeBase === b.knowledgeBase && a.kbRelativePath === b.kbRelativePath;
-}
-
-function metadataPathMatchesReference(
-  metadata: Record<string, unknown>,
-  reference: ChunkReference,
-): boolean {
-  const knowledgeBase = metadata.knowledgeBase;
-  if (typeof knowledgeBase !== 'string' || knowledgeBase !== reference.knowledgeBase) {
-    return false;
-  }
-  const relativePath = metadata.relativePath;
-  if (typeof relativePath === 'string') {
-    return relativePath === reference.displayPath
-      || relativePath === reference.kbRelativePath;
-  }
-  return false;
 }

@@ -89,7 +89,7 @@ jest.mock('./FaissIndexManager.js', () => ({
   FaissIndexManager: FaissIndexManagerMock,
 }));
 
-// Each KnowledgeBaseServer constructor registers a SIGINT listener; the
+// Each KnowledgeBaseServer.run() registers SIGINT/SIGTERM listeners; the
 // default cap of 10 would warn once we cross it across the suite.
 process.setMaxListeners(100);
 
@@ -172,7 +172,7 @@ describe('KnowledgeBaseServer handlers', () => {
         process.env[key] = value;
       }
     }
-    // SIGINT listener is added in the constructor; keep the test process tidy.
+    // run() adds SIGINT/SIGTERM listeners; keep the test process tidy.
     process.removeAllListeners('SIGINT');
     jest.restoreAllMocks();
   });
@@ -372,6 +372,69 @@ describe('KnowledgeBaseServer handlers', () => {
       name: 'open',
       document_count: 0,
     });
+  });
+
+  // --- reindex_status (RFC 022 M3) -------------------------------------------
+
+  it('handleReindexStatus reports idle then a pending mutation refresh for the active model', async () => {
+    await setRetrieveEnv();
+    const server = await freshServer();
+    const modelId = 'huggingface__BAAI-bge-small-en-v1.5';
+    const modelDir = path.join(process.env.FAISS_INDEX_PATH!, 'models', modelId);
+
+    const idle = await server['handleReindexStatus']({});
+    expect(idle.content[0].text).not.toContain('"error"');
+    expect(idle.isError).toBeUndefined();
+    expect(JSON.parse(idle.content[0].text)).toMatchObject({
+      model_id: modelId,
+      write_lock: { held: false, holder: null },
+      mutation_refresh: { state: 'idle' },
+    });
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    server['mutationRefresh'].trigger(modelDir, () => gate);
+    server['mutationRefresh'].trigger(modelDir, async () => undefined, { followUp: true });
+    try {
+      const busy = await server['handleReindexStatus']({ model_name: modelId });
+      expect(JSON.parse(busy.content[0].text).mutation_refresh).toEqual({
+        refreshing: true,
+        pending: true,
+        state: 'refreshing_with_pending',
+      });
+    } finally {
+      release();
+      await server['mutationRefresh'].idle();
+    }
+  });
+
+  it('handleReindexStatus reads a cached manager summary through peek() and never constructs a manager', async () => {
+    await setRetrieveEnv();
+    const server = await freshServer();
+    const modelId = 'huggingface__BAAI-bge-small-en-v1.5';
+    const summary = {
+      status: 'ok', scope: null, model_id: modelId, started_at: null, finished_at: null,
+      duration_ms: 1, files_scanned: 4, files_changed: 2, files_unchanged: 2, files_skipped: 0,
+      chunks_attempted: 0, chunks_added: 0, index_mutated: false, saved: false, sidecars_written: false,
+      warning_count: 0, warnings: [], failure_count: 0, failures: [],
+    };
+    const registry = server['managers'];
+    const peek = jest.spyOn(registry, 'peek').mockReturnValue({ getLastIndexUpdateSummary: () => summary } as any);
+    const getOrCreate = jest.spyOn(registry, 'getOrCreate');
+    const result = await server['handleReindexStatus']({});
+    expect(peek).toHaveBeenCalledWith(modelId);
+    expect(getOrCreate).not.toHaveBeenCalled();
+    expect(JSON.parse(result.content[0].text).last_index_update).toMatchObject({ files_scanned: 4, files_changed: 2 });
+  });
+
+  it('handleReindexStatus returns KB_NOT_FOUND for a traversal or unknown knowledge_base_name', async () => {
+    await setRetrieveEnv();
+    const server = await freshServer();
+    for (const name of ['../outside/sub', 'no-such-kb']) {
+      const result = await server['handleReindexStatus']({ knowledge_base_name: name });
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error.code).toBe('KB_NOT_FOUND');
+    }
   });
 
   // --- handleListModels (RFC 013 M3 §4.5) ----------------------------------
@@ -598,7 +661,12 @@ describe('KnowledgeBaseServer handlers', () => {
 
       let done = false;
       const pending = server['handleRetrieveKnowledge']({ query: 'q' }).then((r: unknown) => { done = true; return r; });
-      await new Promise((r) => setTimeout(r, 30));
+      // Wait until the handler is parked on the gated refresh (the real write
+      // lock can take 100ms+), then let pending microtasks/macrotasks flush so
+      // a premature resolution would have surfaced before we assert.
+      await waitFor(() => updateIndexMock.mock.calls.length > 0);
+      expect(updateIndexMock).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
       expect(done).toBe(false);
       expect(similaritySearchMock).not.toHaveBeenCalled();
       gate.resolve();
@@ -631,7 +699,8 @@ describe('KnowledgeBaseServer handlers', () => {
       const expected = { refresh_mode: 'async', state: 'refreshing', served_from: 'committed_snapshot' };
       expect((first as any).structuredContent.index_status).toEqual(expected);
       expect((second as any).structuredContent.index_status).toEqual(expected);
-      await new Promise((r) => setTimeout(r, 30));
+      // The refresh runs behind the real file lock; wait for it, not a fixed sleep.
+      await waitFor(() => updateIndexMock.mock.calls.length === 1);
       expect(updateIndexMock).toHaveBeenCalledTimes(1);
       expect(updateIndexMock).toHaveBeenCalledWith(undefined);
 
@@ -696,7 +765,12 @@ describe('KnowledgeBaseServer handlers', () => {
 
       let done = false;
       const pending = server['handleRetrieveKnowledge']({ query: 'q' }).then((r: unknown) => { done = true; return r; });
-      await new Promise((r) => setTimeout(r, 30));
+      // Wait until the handler is parked on the gated refresh (the real write
+      // lock can take 100ms+), then let pending microtasks/macrotasks flush so
+      // a premature resolution would have surfaced before we assert.
+      await waitFor(() => updateIndexMock.mock.calls.length > 0);
+      expect(updateIndexMock).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
       expect(done).toBe(false);
       expect(similaritySearchMock).not.toHaveBeenCalled();
       gate.resolve();
@@ -1252,6 +1326,128 @@ describe('KnowledgeBaseServer handlers', () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  it('RFC 022: add_document under a held lock is accepted, then one coalesced background refresh indexes it once the lock frees', async () => {
+    const tempDir = await setRetrieveEnv();
+    await fsp.mkdir(path.join(tempDir, 'alpha'));
+    updateIndexMock.mockResolvedValue(undefined);
+    const modelDir = path.join(process.env.FAISS_INDEX_PATH as string, 'models', 'huggingface__BAAI-bge-small-en-v1.5');
+    const server = await freshServer();
+    const { withWriteLock } = await import('./write-lock.js');
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let acquired!: () => void;
+    const gotLock = new Promise<void>((resolve) => { acquired = resolve; });
+    const holder = withWriteLock(modelDir, async () => { acquired(); await held; });
+    await gotLock;
+
+    const first = await server['handleAddDocument']({ knowledge_base_name: 'alpha', path: 'a.md', content: 'one' });
+    const second = await server['handleAddDocument']({ knowledge_base_name: 'alpha', path: 'b.md', content: 'two' });
+    const firstPayload = JSON.parse(first.content[0].text);
+    const secondPayload = JSON.parse(second.content[0].text);
+    expect(first.isError).toBeUndefined();
+    expect(firstPayload).toMatchObject({ indexed: false, index_status: { refresh_mode: 'background', state: 'queued' } });
+    // The second add found our own background refresh already running.
+    expect(secondPayload.index_status.state).toBe('refreshing');
+    await expect(fsp.readFile(path.join(tempDir, 'alpha', 'a.md'), 'utf-8')).resolves.toBe('one');
+    await expect(fsp.readFile(path.join(tempDir, 'alpha', 'b.md'), 'utf-8')).resolves.toBe('two');
+    expect(updateIndexMock).not.toHaveBeenCalled();
+
+    release();
+    await holder;
+    await server['mutationRefresh'].idle();
+    // Run 1 started with the first add; the second add's bit queued exactly one follow-up.
+    expect(updateIndexMock).toHaveBeenCalledTimes(2);
+    expect(updateIndexMock.mock.calls).toEqual([[undefined], [undefined]]);
+    // The lock is not left held.
+    await withWriteLock(modelDir, async () => undefined, { retries: 0 });
+  }, 30_000);
+
+  it('RFC 022: an add that lands while a mutation refresh is mid-updateIndex queues exactly one follow-up run', async () => {
+    const tempDir = await setRetrieveEnv();
+    await fsp.mkdir(path.join(tempDir, 'alpha'));
+    const server = await freshServer();
+    const manager = await server['managers'].getOrCreate('huggingface__BAAI-bge-small-en-v1.5');
+    // A refresh that has taken the lock and is parked inside updateIndex.
+    const gates: Array<() => void> = [];
+    updateIndexMock.mockImplementation(() => new Promise<void>((resolve) => { gates.push(resolve); }));
+    server['mutationRefresh'].trigger(manager.modelDir, () => server['refreshModelWhenLockFree'](manager));
+    for (let i = 0; i < 200 && gates.length === 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+    expect(gates).toHaveLength(1);
+
+    // The lock is held by that run: the add degrades to pending and joins it as `refreshing`.
+    const added = await server['handleAddDocument']({ knowledge_base_name: 'alpha', path: 'late.md', content: 'late' });
+    expect(JSON.parse(added.content[0].text)).toMatchObject({
+      indexed: false,
+      index_status: { refresh_mode: 'background', state: 'refreshing' },
+    });
+    expect(server['mutationRefresh'].hasPending(manager.modelDir)).toBe(true);
+    expect(updateIndexMock).toHaveBeenCalledTimes(1);
+
+    gates[0]();
+    for (let i = 0; i < 200 && gates.length < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
+    expect(gates).toHaveLength(2);
+    gates[1]();
+    await server['mutationRefresh'].idle();
+    expect(updateIndexMock.mock.calls).toEqual([[undefined], [undefined]]);
+    await expect(fsp.readFile(path.join(tempDir, 'alpha', 'late.md'), 'utf-8')).resolves.toBe('late');
+  }, 30_000);
+
+  it('RFC 022: a failed background refresh is re-armed once, and shutdown abandons new background work', async () => {
+    const tempDir = await setRetrieveEnv();
+    await fsp.mkdir(path.join(tempDir, 'alpha'));
+    const server = await freshServer();
+    const manager = await server['managers'].getOrCreate('huggingface__BAAI-bge-small-en-v1.5');
+    updateIndexMock.mockReset();
+    updateIndexMock.mockRejectedValueOnce(new Error('transient')).mockResolvedValue(undefined);
+    await server['refreshModelWhenLockFree'](manager);
+    expect(updateIndexMock).toHaveBeenCalledTimes(2);
+
+    // A second consecutive failure surfaces (and is logged by the coordinator) instead of looping.
+    updateIndexMock.mockReset();
+    updateIndexMock.mockRejectedValue(new Error('persistent'));
+    await expect(server['refreshModelWhenLockFree'](manager)).rejects.toThrow('persistent');
+    expect(updateIndexMock).toHaveBeenCalledTimes(2);
+
+    // After shutdown began, nothing new is scheduled or started.
+    updateIndexMock.mockReset();
+    server['mutationRefreshStopped'] = true;
+    expect(server['scheduleMutationRefresh'](manager)).toBe('queued');
+    await server['mutationRefresh'].idle();
+    await expect(server['refreshModelWhenLockFree'](manager)).rejects.toThrow('shutting down');
+    expect(updateIndexMock).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('RFC 022: a lock-waiting mutation refresh does not make async-mode reads park on it', async () => {
+    await setRetrieveEnv(); // no committed `index` pointer
+    process.env.KB_RETRIEVE_REFRESH_MODE = 'async';
+    hasLoadedIndexMock.mockReturnValue(false);
+    const modelDir = path.join(process.env.FAISS_INDEX_PATH as string, 'models', 'huggingface__BAAI-bge-small-en-v1.5');
+    await fsp.mkdir(path.join(process.env.KNOWLEDGE_BASES_ROOT_DIR as string, 'alpha'), { recursive: true });
+    const server = await freshServer();
+    const { withWriteLock } = await import('./write-lock.js');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let acquired!: () => void;
+    const gotLock = new Promise<void>((resolve) => { acquired = resolve; });
+    const holder = withWriteLock(modelDir, async () => { acquired(); await held; });
+    await gotLock;
+    try {
+      const added = await server['handleAddDocument']({ knowledge_base_name: 'alpha', path: 'a.md', content: 'a' });
+      expect(JSON.parse(added.content[0].text).indexed).toBe(false);
+      const started = Date.now();
+      const read = await server['handleRetrieveKnowledge']({ query: 'q' });
+      // Fails fast with the lock error (as before RFC 022) instead of waiting for the holder.
+      expect(read.isError).toBe(true);
+      expect(read.content[0].text).toContain('REFRESH_LOCK_BUSY');
+      expect(Date.now() - started).toBeLessThan(15_000);
+    } finally {
+      release();
+      await holder;
+      await server['shutdown']();
+    }
+  }, 40_000);
+
   it('handleAddDocument sends resource list notifications through the HTTP host in HTTP mode', async () => {
     const tempDir = await setRetrieveEnv();
     await fsp.mkdir(path.join(tempDir, 'alpha'));
@@ -1625,6 +1821,39 @@ describe('KnowledgeBaseServer handlers', () => {
     expect(payload).toEqual({ knowledge_base_name: 'alpha', reindexed: true, scope: 'global' });
     expect(notify).not.toHaveBeenCalled();
   });
+
+  it('handleReindexKnowledgeBase reports the lock holder when REFRESH_LOCK_BUSY (RFC 022 M0)', async () => {
+    const tempDir = await setRetrieveEnv();
+    await fsp.mkdir(path.join(tempDir, 'alpha'));
+    const server = await freshServer();
+    const { withWriteLock } = await import('./write-lock.js');
+    const modelDir = path.join(
+      process.env.FAISS_INDEX_PATH as string,
+      'models',
+      'huggingface__BAAI-bge-small-en-v1.5',
+    );
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let acquired!: () => void;
+    const lockTaken = new Promise<void>((resolve) => { acquired = resolve; });
+    const holder = withWriteLock(modelDir, async () => {
+      acquired();
+      await held;
+    });
+    await lockTaken;
+    try {
+      const result = await server['handleReindexKnowledgeBase']({ knowledge_base_name: 'alpha' });
+      expect(result.isError).toBe(true);
+      const payload = JSON.parse(result.content[0].text);
+      expect(payload.error.code).toBe('REFRESH_LOCK_BUSY');
+      expect(payload.error.lock_holder.owner).toMatchObject({ pid: process.pid, pid_alive: true });
+      expect(updateIndexMock).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await holder;
+    }
+  }, 30_000);
 
   it('handleReindexKnowledgeBase notifies when the resource listing changed since the last snapshot', async () => {
     const tempDir = await setRetrieveEnv();
@@ -4131,6 +4360,151 @@ describe('KnowledgeBaseServer handlers', () => {
     await server['activeWarmupPromise'];
   });
 
+  describe('process signal handlers (#1356)', () => {
+    // Dependencies such as signal-exit (via proper-lockfile) own their own
+    // SIGINT/SIGTERM listeners once imported, so assert on the delta over a
+    // baseline taken after the server module is loaded.
+    const counts = () => ({
+      sigint: process.listenerCount('SIGINT'),
+      sigterm: process.listenerCount('SIGTERM'),
+    });
+
+    it('constructing a server installs no SIGINT/SIGTERM handlers', async () => {
+      await setRetrieveEnv();
+      const first = await freshServer();
+      const baseline = counts();
+      new first.constructor();
+      expect(counts()).toEqual(baseline);
+    });
+
+    it('run() installs SIGINT and SIGTERM handlers once, and shutdown removes them', async () => {
+      await setRetrieveEnv();
+      const server = await freshServer();
+      server['runStdio'] = jest.fn().mockResolvedValue(undefined);
+      const baseline = counts();
+
+      await server.run();
+      await server.run();
+      expect(counts()).toEqual({ sigint: baseline.sigint + 1, sigterm: baseline.sigterm + 1 });
+
+      await server['shutdown']();
+      expect(counts()).toEqual(baseline);
+    });
+
+    it('run() removes SIGINT and SIGTERM handlers if transport startup throws', async () => {
+      await setRetrieveEnv();
+      const server = await freshServer();
+      server['runStdio'] = jest.fn().mockRejectedValue(new Error('bind failed'));
+      const baseline = counts();
+      const prevExitCode = process.exitCode;
+      try {
+        await server.run();
+        expect(process.exitCode).toBe(1);
+        expect(counts()).toEqual(baseline);
+      } finally {
+        process.exitCode = prevExitCode;
+      }
+    });
+
+    // Fire the handlers run() installed on top of the baseline listeners.
+    async function runAndGetHandlers(server: any) {
+      const baseline = counts();
+      await server.run();
+      const sigterm = process.listeners('SIGTERM').slice(baseline.sigterm)[0] as (s: NodeJS.Signals) => void;
+      const sigint = process.listeners('SIGINT').slice(baseline.sigint)[0] as (s: NodeJS.Signals) => void;
+      return {
+        sigterm: () => sigterm('SIGTERM'),
+        sigint: () => sigint('SIGINT'),
+        cleanup: () => {
+          process.off('SIGTERM', sigterm);
+          process.off('SIGINT', sigint);
+        },
+      };
+    }
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    it('SIGTERM drains the server and exits 0 on stdio, and a repeated signal drains only once', async () => {
+      await setRetrieveEnv();
+      const server = await freshServer();
+      server['runStdio'] = jest.fn().mockResolvedValue(undefined);
+      const shutdown = jest.fn().mockResolvedValue(undefined);
+      server['shutdown'] = shutdown;
+      const exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const handlers = await runAndGetHandlers(server);
+
+      handlers.sigterm();
+      await settle();
+      expect(shutdown).toHaveBeenCalledTimes(1);
+      expect(exit).toHaveBeenCalledWith(0);
+      handlers.cleanup();
+    });
+
+    it('a hung drain is abandoned after the drain budget and exits non-zero', async () => {
+      await setRetrieveEnv();
+      process.env.KB_DAEMON_DRAIN_TIMEOUT_MS = '50';
+      const server = await freshServer();
+      server['runStdio'] = jest.fn().mockResolvedValue(undefined);
+      server['shutdown'] = jest.fn(() => new Promise<void>(() => {})); // e.g. a refresh stuck in an embed call
+      const exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const handlers = await runAndGetHandlers(server);
+      try {
+        handlers.sigterm();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(exit).not.toHaveBeenCalled();
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        expect(exit).toHaveBeenCalledTimes(1);
+        expect(exit).toHaveBeenCalledWith(1);
+      } finally {
+        delete process.env.KB_DAEMON_DRAIN_TIMEOUT_MS;
+        handlers.cleanup();
+      }
+    });
+
+    it('a second signal during a hung drain force-exits at once with 128 + signal', async () => {
+      await setRetrieveEnv();
+      process.env.KB_DAEMON_DRAIN_TIMEOUT_MS = '60000';
+      const server = await freshServer();
+      server['runStdio'] = jest.fn().mockResolvedValue(undefined);
+      let releaseDrain!: () => void;
+      const shutdown = jest.fn(() => new Promise<void>((resolve) => { releaseDrain = resolve; }));
+      server['shutdown'] = shutdown;
+      const exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const handlers = await runAndGetHandlers(server);
+      try {
+        handlers.sigterm();
+        await settle();
+        expect(exit).not.toHaveBeenCalled();
+        handlers.sigterm();
+        await settle();
+        expect(exit).toHaveBeenCalledWith(143);
+        handlers.sigint();
+        await settle();
+        expect(exit).toHaveBeenCalledWith(130);
+        expect(shutdown).toHaveBeenCalledTimes(1);
+        // Let the drain finish while process.exit is still mocked, so its budget
+        // timer is cleared and nothing can call the real process.exit later.
+        releaseDrain();
+        await settle();
+      } finally {
+        delete process.env.KB_DAEMON_DRAIN_TIMEOUT_MS;
+        handlers.cleanup();
+      }
+    });
+
+    it('a rejected shutdown still exits, non-zero', async () => {
+      await setRetrieveEnv();
+      const server = await freshServer();
+      server['runStdio'] = jest.fn().mockResolvedValue(undefined);
+      server['shutdown'] = jest.fn().mockRejectedValue(new Error('idle wait failed'));
+      const exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const handlers = await runAndGetHandlers(server);
+      handlers.sigint();
+      await settle();
+      expect(exit).toHaveBeenCalledWith(1);
+      handlers.cleanup();
+    });
+  });
+
   it('startup warm-up rebuilds the active model when initialize finds no loaded index (#87)', async () => {
     await setRetrieveEnv();
     hasLoadedIndexMock.mockReturnValue(false);
@@ -4303,12 +4677,12 @@ describe('KnowledgeBaseServer handlers', () => {
   // clients can gate auto-approval and confirm destructive writes. The ten
   // readers are read-only; the three ingest-gated writes carry hand-reviewed
   // destructive/idempotent hints (delete is the only destructive one).
-  it('registers each of the 13 tools with the expected ToolAnnotations hints', async () => {
+  it('registers each of the 14 tools with the expected ToolAnnotations hints', async () => {
     await setRetrieveEnv();
     process.env.KB_INGEST_ENABLED = 'true';
     const server = await freshServer();
 
-    // All 13 tools present so we can assert the writes too.
+    // All 14 tools present so we can assert the writes too.
     expect(registeredToolNames(server)).toEqual(
       expect.arrayContaining([
         'list_knowledge_bases',
@@ -4321,6 +4695,7 @@ describe('KnowledgeBaseServer handlers', () => {
         'list_facets',
         'recommend_knowledge_base',
         'export_citations',
+        'reindex_status',
         'add_document',
         'delete_document',
         'reindex_knowledge_base',
@@ -4338,6 +4713,7 @@ describe('KnowledgeBaseServer handlers', () => {
       'list_facets',
       'recommend_knowledge_base',
       'export_citations',
+      'reindex_status',
     ]) {
       expect(annotationsOf(server, readOnlyTool)).toMatchObject({ readOnlyHint: true });
     }
@@ -4424,8 +4800,8 @@ describe('KnowledgeBaseServer handlers', () => {
     );
     expect(describeOf(server, 'ask_knowledge')).toContain('Answers a question from retrieved knowledge-base context');
     expect(describeOf(server, 'ask_knowledge')).toContain('abstention_reason');
-    expect(describeOf(server, 'delete_document')).toContain('FAISS does not support vector deletion');
-    expect(describeOf(server, 'delete_document')).toContain('orphan vectors');
+    expect(describeOf(server, 'delete_document')).toContain('purged from the index');
+    expect(describeOf(server, 'delete_document')).toContain('Orphan vectors');
     expect(describeOf(server, 'diff_index')).toContain('retrieval-result churn');
   });
 

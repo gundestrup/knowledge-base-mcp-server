@@ -56,7 +56,7 @@ flowchart LR
   end
 ```
 
-The two trees are independent (see [`c4-container.md`](./c4-container.md) for lifecycle notes). Hash sidecars travel with the source file, not with the vector index. Deleting `$FAISS_INDEX_PATH/` removes vectors but not source files; startup/update code treats the missing FAISS store as a rebuild signal and may purge stale sidecars before re-embedding. Moving a KB between roots does not orphan vectors for unrelated KBs.
+The two trees are independent (see [`c4-container.md`](./c4-container.md) for lifecycle notes). Hash sidecars travel with the source file, not with the vector index. Deleting `$FAISS_INDEX_PATH/` removes vectors but not source files; startup/update code treats the missing FAISS store as a rebuild signal and may purge stale sidecars before re-embedding. Moving a KB between roots does not orphan vectors for unrelated KBs. Deleting a source file is handled by the next refresh: vectors whose source no longer exists are removed in place from the index (no re-embedding), and the file's hash sidecar and chunk manifest are deleted; until then retrieval hides hits whose source file is gone (`src/deleted-sources.ts`).
 
 ## Artifacts
 
@@ -71,6 +71,8 @@ Written after a successful FAISS save by `writeSidecarHashes` (`src/file-ingest.
 | atomicity | tmp+rename under the sidecar lock | `src/file-ingest.ts:122-132` |
 
 The path structure mirrors the source tree under `<kb>/`: a file at `<kb>/a/b/c.md` gets a sidecar at `<kb>/.index/a/b/c.md`. ADR [`0002-per-file-hash-sidecars.md`](./adr/0002-per-file-hash-sidecars.md) covers why this layout was chosen over a single `hashes.json` manifest.
+
+The byte hash is the fast path only. For markdown sources the sibling chunk manifest (`<basename>.chunks.json`) also carries an optional `semantic_sha256`: a hash of what reaches the stored chunks (body, tags, lifted frontmatter, sibling-PDF path, chunking config). When the bytes changed but the semantic hash did not, the refresh skips chunking and embedding and only advances both hashes. See [RFC 023](../rfcs/023-semantic-content-hash.md).
 
 ### Pending sidecar commit manifest
 

@@ -13,8 +13,153 @@ export function maybeRedact(text: string, enabled: boolean): { text: string; sum
   return redactSecrets(text);
 }
 
+// Issue #1383 — chained secret keys (`token: pwd: <value>`,
+// `password: token: <value>`): the outer key's bare value run swallows the
+// inner key, so the real value behind it is never scanned.
+//
+// Design, order-independent by construction. `redactSecrets` runs main's rules
+// unchanged and in main's order. Around them:
+//   1. BEFORE the rules, `collectChainValues` scans the ORIGINAL text for chains
+//      of two or more secret-keyword keys and collects the value behind each.
+//   2. AFTER the rules, `redactCollectedValues` makes one pass over their output
+//      and replaces any token or quoted phrase equal to a collected value with
+//      `[REDACTED]`.
+// Invariant: the last step only ever replaces text with `[REDACTED]` and runs
+// after every original rule, so the output can never reveal anything the
+// original rules redacted, whatever the surrounding text (headers, env lines,
+// Bearer/PEM blocks, glued prefixes) does to the chain.
+//
+// Both steps are linear: one scan consuming each key element once with a sticky
+// regex (identifier repetitions are bounded by `{0,63}`, #1348), then one
+// tokenizing pass with Set lookups.
+const CHAIN_KEY_SOURCE =
+  String.raw`\b[A-Za-z0-9_]{0,63}(?:token|pwd|api[_-]?key|client[_-]?secret|password|passwd|secret|cookie)[A-Za-z0-9_]{0,63}\s*[:=]\s*`;
+const CHAIN_KEY_FIND = new RegExp(CHAIN_KEY_SOURCE, 'gi');
+const CHAIN_KEY_NEXT = new RegExp(CHAIN_KEY_SOURCE, 'iy');
+const CHAIN_QUOTED_VALUE = /(['"])((?!\1)[^\r\n])+\1/y;
+const CHAIN_BARE_VALUE = /[^\s'",}]+/y;
+// A collected value is redacted wherever it recurs, so it must look like a
+// credential: >= 8 characters with a letter and a digit (bare), or >= 8 inner
+// characters (quoted). Short or wordlike values (`true`, `null`, `main`) fail
+// this and are left exactly as the original rules leave them.
+const MIN_CHAIN_VALUE_LENGTH = 8;
+const hasCredentialShape = (value: string): boolean =>
+  value.length >= MIN_CHAIN_VALUE_LENGTH && /[A-Za-z]/.test(value) && /\d/.test(value);
+
+interface CollectedChainValues {
+  doubleQuoted: Set<string>;
+  singleQuoted: Set<string>;
+  bare: Set<string>;
+}
+
+function collectChainValues(input: string): CollectedChainValues {
+  const values: CollectedChainValues = {
+    doubleQuoted: new Set<string>(),
+    singleQuoted: new Set<string>(),
+    bare: new Set<string>(),
+  };
+  let pos = 0;
+  while (pos <= input.length) {
+    CHAIN_KEY_FIND.lastIndex = pos;
+    const first = CHAIN_KEY_FIND.exec(input);
+    if (!first) break;
+    let end = first.index + first[0].length;
+    let keys = 1;
+    for (;;) {
+      CHAIN_KEY_NEXT.lastIndex = end;
+      const next = CHAIN_KEY_NEXT.exec(input);
+      if (!next) break;
+      keys++;
+      end += next[0].length;
+    }
+    pos = end;
+    if (keys < 2) continue;
+
+    CHAIN_QUOTED_VALUE.lastIndex = end;
+    const quoted = CHAIN_QUOTED_VALUE.exec(input);
+    if (quoted) {
+      // Quoted values qualify on their inner text alone; skip the bare placeholder.
+      const inner = quoted[0].slice(1, -1);
+      if (inner.length >= MIN_CHAIN_VALUE_LENGTH && inner !== REDACTION_PLACEHOLDER) {
+        if (quoted[1] === '"') values.doubleQuoted.add(quoted[0]);
+        else values.singleQuoted.add(quoted[0]);
+      }
+      pos = end + quoted[0].length;
+      continue;
+    }
+    CHAIN_BARE_VALUE.lastIndex = end;
+    const bare = CHAIN_BARE_VALUE.exec(input)?.[0];
+    if (bare === undefined || bare === REDACTION_PLACEHOLDER) continue;
+    if (!hasCredentialShape(bare)) continue;
+    values.bare.add(bare);
+    pos = end + bare.length;
+  }
+  return values;
+}
+
+const BARE_VALUE_TOKEN = /[^\s'",}]+/g;
+
+function replaceQuotedChainValues(
+  input: string,
+  quote: '"' | "'",
+  values: ReadonlySet<string>,
+): { text: string; count: number } {
+  if (values.size === 0) return { text: input, count: 0 };
+  let out = '';
+  let count = 0;
+  let lastCopied = 0;
+  let pos = 0;
+  while (pos < input.length) {
+    const open = input.indexOf(quote, pos);
+    if (open === -1) break;
+    const close = input.indexOf(quote, open + 1);
+    if (close === -1) break;
+    const candidate = input.slice(open, close + 1);
+    if (!candidate.includes('\n') && !candidate.includes('\r') && values.has(candidate)) {
+      out += input.slice(lastCopied, open);
+      out += `${quote}${REDACTION_PLACEHOLDER}${quote}`;
+      count++;
+      lastCopied = close + 1;
+      pos = close + 1;
+    } else {
+      // Retry `close` as the next opening delimiter so an unpaired same-delimiter
+      // quote or apostrophe (`user's ... 'secret'`, `12" ... "secret"`) cannot
+      // swallow a quoted secret. Every delimiter is visited at most twice -> O(N).
+      pos = close;
+    }
+  }
+  if (count === 0) return { text: input, count: 0 };
+  return { text: out + input.slice(lastCopied), count };
+}
+
+function redactCollectedValues(
+  output: string,
+  values: CollectedChainValues,
+): { text: string; count: number } {
+  let text = output;
+  let count = 0;
+  // Separate passes by delimiter so a surrounding quoted string (JSON value,
+  // prose in quotes, or unpaired same/opposite-delimiter quotes/apostrophes)
+  // cannot swallow and hide an inner chain secret.
+  const dq = replaceQuotedChainValues(text, '"', values.doubleQuoted);
+  text = dq.text;
+  count += dq.count;
+  const sq = replaceQuotedChainValues(text, "'", values.singleQuoted);
+  text = sq.text;
+  count += sq.count;
+  if (values.bare.size > 0) {
+    text = text.replace(BARE_VALUE_TOKEN, (token: string) => {
+      if (!values.bare.has(token)) return token;
+      count++;
+      return REDACTION_PLACEHOLDER;
+    });
+  }
+  return { text, count };
+}
+
 export function redactSecrets(input: string): { text: string; summary: RedactionSummary } {
   let text = input;
+  const chainValues = collectChainValues(input);
   const byType: Record<string, number> = {};
 
   const apply = (
@@ -155,6 +300,10 @@ export function redactSecrets(input: string): { text: string; summary: Redaction
     /\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA)[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,})\b/g,
     () => REDACTION_PLACEHOLDER,
   );
+
+  const chained = redactCollectedValues(text, chainValues);
+  text = chained.text;
+  if (chained.count > 0) byType.key_value_secret = (byType.key_value_secret ?? 0) + chained.count;
 
   return {
     text,

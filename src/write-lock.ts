@@ -52,6 +52,8 @@ export interface WriteLockOwnerMetadata {
   schema_version: typeof WRITE_LOCK_OWNER_SCHEMA_VERSION;
   pid: number;
   command: string;
+  /** Program name only (basename of the script); safe to surface to callers. Absent in older files. */
+  program?: string | null;
   cwd: string | null;
   hostname: string;
   started_at: string;
@@ -82,7 +84,20 @@ function isLockContentionError(err: unknown): boolean {
  *
  * Throws if the lock can't be acquired within the retry budget.
  */
-export async function withWriteLock<T>(resource: string, fn: () => Promise<T>): Promise<T> {
+export interface WithWriteLockOptions {
+  /**
+   * Overrides the acquisition retry budget (default: ~5 retries over a few
+   * seconds). RFC 022 mutation tools pass a small budget so a contended lock
+   * degrades to the accepted-pending path quickly instead of blocking.
+   */
+  retries?: properLockfile.LockOptions['retries'];
+}
+
+export async function withWriteLock<T>(
+  resource: string,
+  fn: () => Promise<T>,
+  options?: WithWriteLockOptions,
+): Promise<T> {
   const resourceKey = path.resolve(resource);
   const currentLocks = heldWriteLocks.getStore();
   if (currentLocks?.has(resourceKey)) return fn();
@@ -99,6 +114,7 @@ export async function withWriteLock<T>(resource: string, fn: () => Promise<T>): 
   try {
     release = await properLockfile.lock(resource, {
       ...WRITE_LOCK_OPTS_BASE,
+      ...(options?.retries === undefined ? {} : { retries: options.retries }),
       lockfilePath,
     });
   } catch (err) {
@@ -177,6 +193,7 @@ async function writeLockOwnerMetadata(ownerPath: string): Promise<void> {
     schema_version: WRITE_LOCK_OWNER_SCHEMA_VERSION,
     pid: process.pid,
     command: process.argv.join(' '),
+    program: path.basename(process.argv[1] ?? process.argv0 ?? '') || null,
     cwd: safeCwd(),
     hostname: os.hostname(),
     started_at: new Date().toISOString(),

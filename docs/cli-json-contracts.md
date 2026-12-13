@@ -601,8 +601,8 @@ Stdout/stderr and exit codes:
   `path:line:column:preview` lines to stdout, writes parser/runtime diagnostics
   to stderr, and uses the same search exit-code classes.
 
-Source and test anchors: `src/cli-search.ts:262-320`,
-`src/cli-search.ts:762-785`, `src/cli-search.ts:985-999`,
+Source and test anchors: `src/cli-search-format.ts::buildDenseSearchJsonPayload`,
+`src/cli-search-output.ts::reportFailure`, `src/cli-search-lexical.ts::runLexicalSearch`,
 `src/formatter.ts:136-213`, `src/search-errors-core.ts::formatKbSearchFailureJson`,
 `src/formatter.test.ts:161-213`, `src/search-errors-core.test.ts:12-60`.
 
@@ -676,11 +676,11 @@ the first bad row: a rejected or input/configuration failure contributes `2`,
 other classified failures contribute `1`, and the process exits with the
 maximum contribution observed across all rows (`0` when all rows succeed).
 
-Source anchors: `src/cli-search.ts:2090` (schema version),
-`src/cli-search.ts:2115-2322` (row loop, dense-only rejection, envelopes),
-`src/cli-search.ts:2423-2530` (input record parser),
-`src/cli-search.ts:2547-2570` (failure envelope writer),
-`src/cli-search.ts:2631-2637` (neighbor-context bounds).
+Source anchors: `src/cli-search-batch.ts:76` (schema version),
+`src/cli-search-batch.ts:101-315` (row loop, dense-only rejection, envelopes),
+`src/cli-search-batch.ts:410-518` (input record parser),
+`src/cli-search-batch.ts:534-557` (failure envelope writer),
+`src/cli-search-batch.ts:620-625` (neighbor-context bounds).
 
 ## `kb ask`
 
@@ -1244,7 +1244,7 @@ Report envelope:
     }
   },
   "cli": {
-    "version": "0.3.0",
+    "version": "0.4.0",
     "package_root": "/path/to/package",
     "invoked_path": "/path/to/kb",
     "symlinked_checkout_path": "/path/to/checkout"
@@ -1321,7 +1321,7 @@ Stable fields:
   the summary `status: "partial"` rather than silently treating skipped
   directories as absent.
 
-Source and test anchors: `src/cli-doctor.ts:1446-1776`,
+Source and test anchors: `src/cli-doctor-report.ts::buildDoctorReport`,
 `src/cli-doctor.test.ts:717-1084`.
 
 Stdout/stderr and exit codes:
@@ -1519,9 +1519,11 @@ disabled, or the fake judge is active in the current process environment/profile
 state. The command exits `1` only when the focused endpoint report has overall
 `status: "error"`.
 
-Source and test anchors: `src/cli-doctor.ts:92-146`,
-`src/cli-doctor.ts:347-418`, `src/cli-doctor.ts:421-743`,
-`src/cli-doctor.ts:711-731`, `src/cli-doctor.ts:972-1032`,
+Source and test anchors: `src/cli-doctor-llm.ts::readLlmEndpointHealth`,
+`src/cli-doctor-endpoints.ts::buildEndpointReadinessReport`,
+`src/cli-doctor-endpoints.ts::readKbDaemonEndpointHealth`,
+`src/cli-doctor-endpoints.ts::probeTcpBind`,
+`src/cli-doctor-endpoints.ts::formatEndpointReadinessMarkdown`,
 `src/cli-doctor.test.ts:1425-1715`,
 `src/cli-json-contracts.test.ts:215-237`.
 
@@ -2680,7 +2682,7 @@ Stable fields:
   counts shown above and a `files` array sorted by `source`.
 - `files[].status` is `complete` (every chunk has a preface) or `incomplete`.
 - `files[].error_codes` is a sorted array of distinct contextual error codes
-  (`llm_unreachable`, `llm_malformed`, `llm_refusal`, `llm_throttled`, `truncated_doc`).
+  (`llm_unreachable`, `llm_malformed`, `llm_refusal`, `llm_truncated`, `llm_throttled`, `truncated_doc`).
 - `totals` aggregates every reported KB.
 
 Notes:

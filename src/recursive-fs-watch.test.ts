@@ -277,6 +277,87 @@ describe('RecursiveKbWatcher (RFC 007 §6.6 / issue #212)', () => {
     expect(onChange).toHaveBeenCalledWith(KB);
   });
 
+  describe('excludePaths pruning in per-directory mode (issue #1356)', () => {
+    async function mk(...rel: string[]): Promise<void> {
+      await fsp.mkdir(path.join(tempDir, KB, ...rel), { recursive: true });
+    }
+
+    it('attaches no watch to an excluded directory or anything below it at start', async () => {
+      await mk('keep', 'deep');
+      await mk('vendor', 'pkg', 'lib');
+      const watcher = makeWatcher({ onChange: jest.fn().mockResolvedValue(undefined), excludePaths: ['vendor/**'] });
+      await watcher.start();
+      // root + keep + keep/deep; vendor, vendor/pkg and vendor/pkg/lib are pruned.
+      expect(watcher.watchedDirectoryCount(KB)).toBe(3);
+      await watcher.stop();
+    });
+
+    it('does not attach a newly created excluded directory', async () => {
+      const watcher = makeWatcher({ onChange: jest.fn().mockResolvedValue(undefined), excludePaths: ['vendor/**'] });
+      await watcher.start();
+      const watchedAtStart = watcher.watchedDirectoryCount(KB);
+
+      await mk('vendor', 'fresh');
+      await fsp.writeFile(path.join(tempDir, KB, 'vendor', 'fresh', 'note.md'), 'x');
+      await watcher.handlePossibleNewDirectory(KB, 'vendor');
+      await watcher.handlePossibleNewDirectory(KB, 'vendor/fresh');
+      expect(watcher.watchedDirectoryCount(KB)).toBe(watchedAtStart);
+
+      await mk('docs');
+      await watcher.handlePossibleNewDirectory(KB, 'docs');
+      expect(watcher.watchedDirectoryCount(KB)).toBe(watchedAtStart + 1);
+      await watcher.stop();
+    });
+
+    // File-shaped or single-level patterns can leave ingestable files beneath a
+    // directory (other extensions, deeper levels), so their directories must
+    // stay watched or those files would never trigger a refresh.
+    it.each([
+      ['**/*.md', ['notes/a.txt']],
+      ['drafts/**/*.md', ['drafts/page.html']],
+      ['archive/**/!(*.txt)', ['archive/keep.txt']],
+      ['drafts/*/*/*', ['drafts/sub/a.md']],
+      ['drafts/*', ['drafts/sub/a.md']],
+    ] as const)('keeps every directory watched for pattern %s', async (pattern, files) => {
+      const dirs = new Set(files.map((f) => path.dirname(f)));
+      for (const dir of dirs) await mk(...dir.split('/'));
+      const watcher = makeWatcher({ onChange: jest.fn().mockResolvedValue(undefined), excludePaths: [pattern] });
+      await watcher.start();
+      const expected = new Set<string>(['']);
+      for (const dir of dirs) {
+        const parts = dir.split('/');
+        for (let i = 1; i <= parts.length; i += 1) expected.add(parts.slice(0, i).join('/'));
+      }
+      expect(watcher.watchedDirectoryCount(KB)).toBe(expected.size);
+      await watcher.stop();
+    });
+
+    it.each([
+      ['vendor/**', 'vendor/pkg/lib'],
+      ['**/node_modules/**', 'app/node_modules/dep/src'],
+      ['**/node_modules/**', 'node_modules/dep'],
+    ] as const)('prunes the subtree for directory pattern %s', async (pattern, deepest) => {
+      await mk('keep');
+      await mk(...deepest.split('/'));
+      const watcher = makeWatcher({ onChange: jest.fn().mockResolvedValue(undefined), excludePaths: [pattern] });
+      await watcher.start();
+      const parts = deepest.split('/');
+      const excludedAt = parts.findIndex((part) => part === 'vendor' || part === 'node_modules');
+      // root + keep + the unexcluded ancestors of the excluded directory.
+      expect(watcher.watchedDirectoryCount(KB)).toBe(2 + excludedAt);
+      await watcher.stop();
+    });
+
+    it('prunes built-in excluded directories such as logs/', async () => {
+      await mk('logs', 'deep');
+      await mk('keep');
+      const watcher = makeWatcher({ onChange: jest.fn().mockResolvedValue(undefined) });
+      await watcher.start();
+      expect(watcher.watchedDirectoryCount(KB)).toBe(2);
+      await watcher.stop();
+    });
+  });
+
   describe('per-directory discovery of subdirs created after start (issue #893)', () => {
     it('indexes a file already present when a new subdirectory is first observed', async () => {
       // mkdir-then-immediate-write: the file exists before the new
@@ -303,18 +384,33 @@ describe('RecursiveKbWatcher (RFC 007 §6.6 / issue #212)', () => {
     it('indexes a file already present in a nested subdirectory of a newly observed dir', async () => {
       const onChange = jest.fn().mockResolvedValue(undefined);
       const watcher = makeWatcher({ onChange, debounceMs: 25 });
-      await watcher.start();
-      const watchedAtStart = watcher.watchedDirectoryCount(KB);
+      const originalWatch = fs.watch;
+      // Suppress kernel callbacks: a real fs.watch event from the mkdir could
+      // start the same discovery first, making the awaited hook return early
+      // on the duplicate-attach guard while that scan is still registering
+      // `nested`. With only the hook driving discovery, the count is exact.
+      const watchSpy = jest.spyOn(fs, 'watch').mockImplementation((dir) => originalWatch(dir, () => undefined));
+      try {
+        await watcher.start();
+        const watchedAtStart = watcher.watchedDirectoryCount(KB);
 
-      await fsp.mkdir(path.join(tempDir, KB, 'topic/nested'), { recursive: true });
-      await fsp.writeFile(path.join(tempDir, KB, 'topic/nested/note.md'), 'hello');
-      await watcher.handlePossibleNewDirectory(KB, 'topic');
+        await fsp.mkdir(path.join(tempDir, KB, 'topic/nested'), { recursive: true });
+        await fsp.writeFile(path.join(tempDir, KB, 'topic/nested/note.md'), 'hello');
+        await watcher.handlePossibleNewDirectory(KB, 'topic');
 
-      expect(watcher.watchedDirectoryCount(KB)).toBe(watchedAtStart + 2);
-      await drain(80);
-      await watcher.stop();
-      expect(onChange).toHaveBeenCalledTimes(1);
-      expect(onChange).toHaveBeenCalledWith(KB);
+        expect(watcher.watchedDirectoryCount(KB)).toBe(watchedAtStart + 2);
+        // Bounded poll for the debounced onChange rather than a fixed sleep.
+        for (let i = 0; i < 200 && onChange.mock.calls.length === 0; i += 1) {
+          await drain(10);
+        }
+        // Extra window so a spurious second run would surface.
+        await drain(80);
+        expect(onChange).toHaveBeenCalledTimes(1);
+        expect(onChange).toHaveBeenCalledWith(KB);
+      } finally {
+        await watcher.stop();
+        watchSpy.mockRestore();
+      }
     });
 
     it('does not attach a second watcher to a directory that already has one', async () => {

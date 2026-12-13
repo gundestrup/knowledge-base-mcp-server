@@ -26,6 +26,7 @@ import {
   LIST_KNOWLEDGE_BASES_DESCRIPTION,
   LIST_MODELS_DESCRIPTION,
   RECOMMEND_KNOWLEDGE_BASE_DESCRIPTION,
+  REINDEX_STATUS_DESCRIPTION,
   REINDEX_KNOWLEDGE_BASE_DESCRIPTION,
   RETRIEVE_KNOWLEDGE_DESCRIPTION,
 } from './config/mcp-descriptions.js';
@@ -153,6 +154,12 @@ export const KB_STATS_INPUT = {
     .describe('Name of a single KB to scope to. If omitted, every registered KB is reported.'),
 };
 
+// RFC 022 M3 (#1315) — reindex_status: both args optional.
+export const REINDEX_STATUS_INPUT = {
+  model_name: z.string().optional().describe('Optional registered embedding model id. If omitted, the active model is used.'),
+  knowledge_base_name: z.string().optional().describe('Optional KB name; scopes the contextual_progress rollup and reads only the sidecars of that KB (the write lock and refresh state are per model). Unknown names fail with KB_NOT_FOUND.'),
+};
+
 export const DIFF_INDEX_INPUT = {
   before: z.string().describe('BEFORE index version number, relative directory, or absolute version directory.'),
   after: z.string().describe('AFTER index version number, relative directory, or absolute version directory.'),
@@ -274,6 +281,10 @@ export const ADD_DOCUMENT_INPUT = {
 export const DELETE_DOCUMENT_INPUT = {
   knowledge_base_name: z.string().describe('The name of the knowledge base to delete from.'),
   path: z.string().describe('KB-relative document path to delete.'),
+  wait: z
+    .boolean()
+    .optional()
+    .describe('When true, wait for the per-model write lock and delete under it (fails with REFRESH_LOCK_BUSY if it stays contended). Default false: if another writer holds the lock the file is deleted anyway and the response reports indexed: false.'),
 };
 
 export const REINDEX_KNOWLEDGE_BASE_INPUT = {
@@ -304,7 +315,7 @@ export interface McpToolSpec {
   annotations: ToolAnnotations;
 }
 
-// Shared annotation objects. The ten readers do not modify their environment;
+// Shared annotation objects. The eleven readers do not modify their environment;
 // per the MCP spec `destructiveHint`/`idempotentHint` are meaningful only when
 // `readOnlyHint === false`, so a lone `readOnlyHint: true` is the complete hint
 // for a reader.
@@ -319,6 +330,8 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
   { name: 'list_models', description: LIST_MODELS_DESCRIPTION, annotations: READ_ONLY_ANNOTATIONS },
   { name: 'kb_stats', description: KB_STATS_DESCRIPTION, inputShape: KB_STATS_INPUT, annotations: READ_ONLY_ANNOTATIONS },
   { name: 'diff_index', description: DIFF_INDEX_DESCRIPTION, inputShape: DIFF_INDEX_INPUT, annotations: READ_ONLY_ANNOTATIONS },
+  // RFC 022 M3 (#1315) — read-only lock/refresh progress mirroring `kb reindex status` plus the lock holder.
+  { name: 'reindex_status', description: REINDEX_STATUS_DESCRIPTION, inputShape: REINDEX_STATUS_INPUT, annotations: READ_ONLY_ANNOTATIONS },
   // Issue #1133 — read-only seed-chunk "more-like-this" expansion mirroring `kb related`.
   { name: 'find_related', description: FIND_RELATED_DESCRIPTION, inputShape: FIND_RELATED_INPUT, annotations: READ_ONLY_ANNOTATIONS },
   // Issue #1151 — read-only frontmatter-facet enumeration mirroring `kb tags`.
