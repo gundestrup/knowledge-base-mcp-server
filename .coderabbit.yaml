@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: quiet
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        - Comment only on issues that block merging: bugs, security, data loss, correctness regressions, and operational failures.
+        - Ignore style, formatting, naming, and lint-only concerns. Linters and formatters own those.
+        - Do not comment on cyclomatic complexity, non-null assertions, `any` in tests, missing `await` in interface-mandated async functions, wildcard-import style, or other maintainability nits unless they create a concrete bug in the changed code.
+        - Mention a repeated pattern once, at summary level.
