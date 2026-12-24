@@ -54,6 +54,12 @@ const babelTransformPackagePattern = [
   'decode-named-character-reference',
   'dequal',
   'devlop',
+  // domutils 4 (forced via package.json overrides) and its nested deps are pure ESM.
+  'domutils',
+  'dom-serializer',
+  'domhandler',
+  'domelementtype',
+  'entities',
 ].join('|');
 
 const baseConfig = {

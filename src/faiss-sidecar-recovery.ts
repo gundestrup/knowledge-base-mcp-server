@@ -221,7 +221,7 @@ export async function writeSemanticBackfillDone(
     path.join(modelDir, SEMANTIC_BACKFILL_FILE),
     JSON.stringify({
       schema_version: SEMANTIC_BACKFILL_SCHEMA_VERSION,
-      kbs: [...kbs].sort(),
+      kbs: [...kbs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
       extras_wire_visible: extrasWireVisible,
     }),
     { encoding: 'utf-8' },
