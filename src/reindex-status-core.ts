@@ -150,7 +150,7 @@ function summarizeLastUpdate(summary: IndexUpdateSummary): ReindexStatusLastUpda
     chunks_added: summary.chunks_added,
     warning_count: summary.warning_count,
     failure_count: summary.failure_count,
-    warning_codes: [...codes].sort(),
+    warning_codes: [...codes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
   };
 }
 
