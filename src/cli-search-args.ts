@@ -4,7 +4,7 @@ import * as path from 'path';
 import {
   MAX_NEIGHBOR_CONTEXT_WINDOW,
   type NeighborContextOptions,
-} from './FaissIndexManager.js';
+} from './faiss-neighbor-context.js';
 import {
   parseHybridRrfWeight,
   type HybridRrfWeights,
@@ -422,11 +422,4 @@ export function hasNeighborContext(parsed: SearchArgs): boolean {
   return before > 0 || after > 0;
 }
 
-export async function readAllStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  return new Promise((resolve, reject) => {
-    process.stdin.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
-    process.stdin.on('error', reject);
-  });
-}
+export { readAllStdin } from './cli-stdin.js';

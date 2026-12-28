@@ -1,6 +1,7 @@
 // mcp-retrieve-hybrid.ts
 import { type CallToolResult, type TextContent } from '@modelcontextprotocol/sdk/types.js';
-import type { NeighborContextOptions, SimilaritySearchTiming } from './FaissIndexManager.js';
+import type { NeighborContextOptions } from './faiss-neighbor-context.js';
+import type { SimilaritySearchTiming } from './search-index-adapter.js';
 import { ActiveModelResolutionError, resolveActiveModel } from './model-resolution.js';
 import {
   FRONTMATTER_EXTRAS_WIRE_VISIBLE,
@@ -48,6 +49,10 @@ import {
   withDegradationMetadata,
   withDegradationSummary,
   withIndexStatus,
+  withLexicalCoverage,
+  getLexicalCoverage,
+  formatLexicalCoverageFooter,
+  type LexicalCoverage,
   hasNeighborContext,
   hasRetrievalFilters,
   topSourcesForCanonicalLog,
@@ -170,6 +175,7 @@ export async function handleRetrieveKnowledgeHybrid(deps: McpRetrieveDeps, input
 
     const [denseResults, lexicalLegResult] = await Promise.all([densePromise, lexicalPromise]);
     const lexicalResults = lexicalLegResult.hits;
+    const partialLexicalCoverage = getLexicalCoverage(kbs.length, lexicalLegResult.failed);
     if (canonical) {
       canonical.embed_ms = denseTiming.embed_query_ms;
       canonical.faiss_ms = denseTiming.faiss_search_ms ?? denseTiming.query_search_ms;
@@ -311,6 +317,9 @@ export async function handleRetrieveKnowledgeHybrid(deps: McpRetrieveDeps, input
     responseText = modelNameOverride !== undefined
       ? `> _Model: ${activeModelId}_\n${header}\n\n${responseText}`
       : `${header}\n\n${responseText}`;
+    if (partialLexicalCoverage !== undefined) {
+      responseText = `${responseText}\n\n${formatLexicalCoverageFooter(partialLexicalCoverage)}`;
+    }
     const degradation = degradationSummaryFields({
       degraded: degradedReason === null ? undefined : true,
       degrade_reason: degradedReason ?? undefined,
@@ -325,9 +334,12 @@ export async function handleRetrieveKnowledgeHybrid(deps: McpRetrieveDeps, input
     const content: TextContent = { type: 'text', text: responseText };
     const response = withGateVerdict({ content: [content] }, gate.verdict);
     const responseWithSummary = withDegradationSummary(response, degradation.degraded_stages);
-    return withIndexStatus(degradedReason === null
-      ? responseWithSummary
-      : withDegradationMetadata(responseWithSummary, degradedReason), indexStatus);
+    return withLexicalCoverage(
+      withIndexStatus(degradedReason === null
+        ? responseWithSummary
+        : withDegradationMetadata(responseWithSummary, degradedReason), indexStatus),
+      partialLexicalCoverage,
+    );
   } catch (error: unknown) {
     const err = toError(error);
     searchLatencyMetrics.record({
@@ -397,6 +409,7 @@ export async function handleRetrieveKnowledgeLexical(deps: McpRetrieveDeps, inpu
       const suffix = failedNames !== undefined && failedNames.length > 0 ? `: ${failedNames}` : '';
       throw new Error(`lexical retrieval failed for every scoped knowledge base${suffix}`);
     }
+    const partialLexicalCoverage = getLexicalCoverage(kbs.length, lexicalLegResult.failed);
     let ranked = lexicalLegResult.hits.slice(0, topK);
     const lexicalHitIds = new Set(ranked.map((r) => chunkIdFromMetadata(r.metadata)));
 
@@ -458,6 +471,9 @@ export async function handleRetrieveKnowledgeLexical(deps: McpRetrieveDeps, inpu
     });
     const header = `> _Mode: lexical (BM25); fetched ${lexicalLegResult.hits.length} (#973)._`;
     responseText = `${header}\n\n${responseText}`;
+    if (partialLexicalCoverage !== undefined) {
+      responseText = `${responseText}\n\n${formatLexicalCoverageFooter(partialLexicalCoverage)}`;
+    }
     const degradation = degradationSummaryFields({
       gate: canonical?.gate,
     });
@@ -468,7 +484,10 @@ export async function handleRetrieveKnowledgeLexical(deps: McpRetrieveDeps, inpu
 
     const content: TextContent = { type: 'text', text: responseText };
     const response = withGateVerdict({ content: [content] }, gate.verdict);
-    return withDegradationSummary(response, degradation.degraded_stages);
+    return withLexicalCoverage(
+      withDegradationSummary(response, degradation.degraded_stages),
+      partialLexicalCoverage,
+    );
   } catch (error: unknown) {
     const err = toError(error);
     searchLatencyMetrics.record({
@@ -488,7 +507,10 @@ export async function runDegradedLexicalOnly(deps: McpRetrieveDeps, input: {
   /** Issue #975 — named subset scope (mutually exclusive with the scalar name). */
   knowledgeBaseNames?: readonly string[];
   fetchK: number;
-}): Promise<{ results: Array<{ pageContent: string; metadata: Record<string, unknown>; score: number }> } | null> {
+}): Promise<{
+  results: Array<{ pageContent: string; metadata: Record<string, unknown>; score: number }>;
+  lexicalCoverage?: LexicalCoverage;
+} | null> {
   const allKbNames = await listKnowledgeBases(KNOWLEDGE_BASES_ROOT_DIR);
   const kbNames = selectScopedKbNames(allKbNames, input.knowledgeBaseName, input.knowledgeBaseNames);
   if (kbNames.length === 0) return null;
@@ -509,5 +531,8 @@ export async function runDegradedLexicalOnly(deps: McpRetrieveDeps, input: {
     },
   });
   if (row.failed >= kbs.length) return null;
-  return { results: row.hits };
+  const lexicalCoverage = getLexicalCoverage(kbs.length, row.failed);
+  return lexicalCoverage === undefined
+    ? { results: row.hits }
+    : { results: row.hits, lexicalCoverage };
 }

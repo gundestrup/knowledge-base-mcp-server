@@ -47,6 +47,7 @@ const serialTestMatch = serialTestPathPatterns.map(serialTestMatchFromPath);
 
 const babelTransformPackagePattern = [
   '@langchain/community',
+  'fast-check',
   'mdast-util-[^/]+',
   'micromark[^/]*',
   'unist-util-[^/]+',
@@ -76,13 +77,18 @@ const baseConfig = {
     // uuid@14 (nested under @langchain/community 1.x) is ESM-only; jest's CJS
     // runtime can't parse it. Map to the CJS shim — see test-support/uuid-shim.ts.
     '^uuid$': '<rootDir>/src/test-support/uuid-shim.ts',
+    // Issue #1413 — proper-lockfile registers a top-level signal-exit@3 hook on
+    // every module evaluation; route through a worker-wide singleton bridge so
+    // jest.resetModules() does not pile POSIX signal listeners onto `process`.
+    '^signal-exit$': '<rootDir>/src/test-support/signal-exit-shim.cjs',
   },
   transform: {
     // Issue #984 / #1355 — @langchain/community's dist .cjs keeps lazy
     // `await import('faiss-node')` calls, and mdast-util-from-markdown (+ its
-    // micromark/unist graph) is pure ESM; jest's CJS runtime cannot service
-    // either without --experimental-vm-modules (which breaks 153 other tests
-    // process-wide). Transform just these allowlisted packages via babel-jest.
+    // micromark/unist graph) and fast-check@5 are pure ESM; jest's CJS runtime
+    // cannot service them without --experimental-vm-modules (which breaks 153
+    // other tests process-wide). Transform just these allowlisted packages via
+    // babel-jest.
     [`node_modules/(?:${babelTransformPackagePattern})/.+\\.[cm]?js$`]: [
       'babel-jest',
       {

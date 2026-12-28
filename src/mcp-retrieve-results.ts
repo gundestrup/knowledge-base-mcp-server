@@ -1,6 +1,6 @@
 // mcp-retrieve-results.ts
 import { type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import type { NeighborContextOptions } from './FaissIndexManager.js';
+import type { NeighborContextOptions } from './faiss-neighbor-context.js';
 import { type RetrieveIndexStatus } from './retrieve-refresh.js';
 import { type CanonicalDegradedStage } from './canonical-log.js';
 import { type DenseDegradationReason } from './search-core.js';
@@ -65,6 +65,42 @@ export function withDegradationSummary<T extends CallToolResult>(
       ...((result as { structuredContent?: Record<string, unknown> }).structuredContent ?? {}),
       degraded: true,
       degraded_stages: stages,
+    },
+  } as T;
+}
+
+/**
+ * Issue #1459 / #1483 / #1484 — count-only coverage metadata attached when a
+ * scoped lexical fan-out fails for one or more KBs (partial or total failure).
+ */
+export interface LexicalCoverage {
+  scoped: number;
+  failed: number;
+}
+
+export function getLexicalCoverage(scoped: number, failed: number): LexicalCoverage | undefined {
+  return scoped > 0 && failed > 0
+    ? { scoped, failed }
+    : undefined;
+}
+
+export function formatLexicalCoverageFooter(coverage: LexicalCoverage): string {
+  if (coverage.failed >= coverage.scoped) {
+    return `> _Lexical coverage unavailable: ${coverage.failed} of ${coverage.scoped} scoped knowledge bases failed to search._`;
+  }
+  return `> _Partial lexical coverage: ${coverage.failed} of ${coverage.scoped} scoped knowledge bases failed to search._`;
+}
+
+export function withLexicalCoverage<T extends CallToolResult>(
+  result: T,
+  coverage: LexicalCoverage | undefined,
+): T {
+  if (coverage === undefined) return result;
+  return {
+    ...result,
+    structuredContent: {
+      ...((result as { structuredContent?: Record<string, unknown> }).structuredContent ?? {}),
+      lexical_coverage: coverage,
     },
   } as T;
 }
