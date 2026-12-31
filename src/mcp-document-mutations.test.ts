@@ -3,9 +3,11 @@ import * as crypto from 'crypto';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import * as properLockfile from 'proper-lockfile';
 import { FAISS_INDEX_PATH } from './config/paths.js';
 import type { FaissIndexManager } from './FaissIndexManager.js';
 import { KB_WRITE_POLICY_FILENAME } from './kb-write-policy.js';
+import * as fileMutation from './file-mutation.js';
 import { withWriteLock, writeLockPathFor } from './write-lock.js';
 import {
   __setDocumentMutationTestHooksForTests,
@@ -135,6 +137,31 @@ describe('mcp-document-mutations', () => {
     });
   });
 
+  it('handleAddDocument rejects trailing-slash paths with VALIDATION (#1515)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-trailing-slash-'));
+    await fsp.mkdir(path.join(tempDir, 'alpha'));
+    const { manager, updateIndex } = createManager(tempDir);
+    const { context } = createContext(tempDir, manager);
+
+    try {
+      for (const badPath of ['note.md/', 'note.md\\']) {
+        const result = await handleAddDocument({
+          knowledge_base_name: 'alpha',
+          path: badPath,
+          content: 'nope',
+        }, context);
+        expect(result.isError).toBe(true);
+        expect(parseTextPayload(result)).toMatchObject({
+          error: { code: 'VALIDATION' },
+        });
+      }
+      await expect(exists(path.join(tempDir, 'alpha', 'note.md'))).resolves.toBe(false);
+      expect(updateIndex).not.toHaveBeenCalled();
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   const itSymlink = process.platform === 'win32' ? it.skip : it;
 
   itSymlink('handleAddDocument refuses a dangling in-KB symlink and creates nothing outside the KB (#1191)', async () => {
@@ -220,6 +247,65 @@ describe('mcp-document-mutations', () => {
       succeeded: true,
       message: 'removed newly written document',
     });
+  });
+
+  it('handleAddDocument restores a concurrently created regular file instead of unlinking on rollback (#1561)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-concurrent-create-'));
+    await fsp.mkdir(path.join(tempDir, 'alpha'));
+    const documentPath = path.join(tempDir, 'alpha', 'race.md');
+    const { manager, updateIndex } = createManager(tempDir);
+    updateIndex.mockRejectedValueOnce(new Error('simulated embed failure'));
+    const { context } = createContext(tempDir, manager);
+    const restoreHooks = __setDocumentMutationTestHooksForTests({
+      afterAddDocumentSnapshot: async () => {
+        await fsp.writeFile(documentPath, 'CONCURRENT\n', 'utf-8');
+      },
+    });
+    try {
+      const result = await handleAddDocument({
+        knowledge_base_name: 'alpha',
+        path: 'race.md',
+        content: 'WINNER\n',
+      }, context);
+
+      expect(result.isError).toBe(true);
+      await expect(fsp.readFile(documentPath, 'utf-8')).resolves.toBe('CONCURRENT\n');
+      expect(parseTextPayload(result).error.rollback).toMatchObject({
+        attempted: true,
+        succeeded: true,
+        message: 'restored previous document content',
+      });
+    } finally {
+      restoreHooks();
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handleAddDocument falls back to create if a file vanishes before rewrite replacement (#1561)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-vanished-rewrite-'));
+    await fsp.mkdir(path.join(tempDir, 'alpha'));
+    const documentPath = path.join(tempDir, 'alpha', 'vanish.md');
+    await fsp.writeFile(documentPath, 'INITIAL\n', 'utf-8');
+    const { manager, updateIndex } = createManager(tempDir);
+    updateIndex.mockRejectedValueOnce(new Error('simulated embed failure'));
+    const { context } = createContext(tempDir, manager);
+    const restoreHooks = __setDocumentMutationTestHooksForTests({
+      afterAddDocumentSnapshot: async () => {
+        await fsp.unlink(documentPath);
+      },
+    });
+    try {
+      const result = await handleAddDocument({
+        knowledge_base_name: 'alpha',
+        path: 'vanish.md',
+        content: 'NEW\n',
+      }, context);
+      expect(result.isError).toBe(true);
+      await expect(exists(documentPath)).resolves.toBe(false);
+    } finally {
+      restoreHooks();
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('handleDeleteDocument removes the file and hash sidecar without re-indexing', async () => {
@@ -1093,5 +1179,430 @@ describe('mcp-document-mutations', () => {
         await fsp.rm(tempDir, { recursive: true, force: true });
       }
     });
+
+    it('rejects concurrent add_document creates on an append-only shelf under model-lock contention (#1499)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-append-only-race-'));
+      await fsp.mkdir(path.join(tempDir, 'alpha'), { recursive: true });
+      await fsp.writeFile(
+        path.join(tempDir, 'alpha', KB_WRITE_POLICY_FILENAME),
+        '{"mutations":"append-only"}\n',
+        'utf-8',
+      );
+      const { manager } = createManager(tempDir);
+      const { context } = createContext(tempDir, manager);
+      const release = await holdLock(manager.modelDir);
+      try {
+        const [first, second] = await Promise.all([
+          handleAddDocument({ knowledge_base_name: 'alpha', path: 'note.md', content: 'FIRST' }, context),
+          handleAddDocument({ knowledge_base_name: 'alpha', path: 'note.md', content: 'SECOND' }, context),
+        ]);
+        const successes = [first, second].filter((r) => r.isError === undefined);
+        const failures = [first, second].filter((r) => r.isError === true);
+        expect(successes).toHaveLength(1);
+        expect(failures).toHaveLength(1);
+        expect(parseTextPayload(failures[0])).toMatchObject({
+          error: {
+            code: 'PERMISSION_DENIED',
+            message: expect.stringContaining('append-only'),
+          },
+        });
+        const winnerContent = successes[0] === first ? 'FIRST' : 'SECOND';
+        await expect(fsp.readFile(path.join(tempDir, 'alpha', 'note.md'), 'utf-8')).resolves.toBe(winnerContent);
+      } finally {
+        await release();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 15000);
+
+    it('falls back to atomic rewrite on EEXIST when policy allows rewrites (#1529)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-eexist-rewrite-'));
+      await fsp.mkdir(path.join(tempDir, 'alpha'), { recursive: true });
+      const target = path.join(tempDir, 'alpha', 'race.md');
+      const { manager } = createManager(tempDir);
+      const { context } = createContext(tempDir, manager);
+      const createSpy = jest.spyOn(fileMutation, 'createFileAtomically').mockImplementationOnce(async () => {
+        await fsp.writeFile(target, 'CONCURRENT', 'utf-8');
+        throw Object.assign(new Error('file already exists'), { code: 'EEXIST' });
+      });
+      try {
+        const result = await handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'race.md', content: 'WINNER' },
+          context,
+        );
+        expect(result.isError).toBeUndefined();
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        await expect(fsp.readFile(target, 'utf-8')).resolves.toBe('WINNER');
+      } finally {
+        createSpy.mockRestore();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('restores a concurrently created file on index failure after EEXIST fallback (#1529)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-eexist-rollback-'));
+      await fsp.mkdir(path.join(tempDir, 'alpha'), { recursive: true });
+      const target = path.join(tempDir, 'alpha', 'race.md');
+      const { manager, updateIndex } = createManager(tempDir);
+      updateIndex.mockRejectedValueOnce(new Error('index boom'));
+      const { context } = createContext(tempDir, manager);
+      const createSpy = jest.spyOn(fileMutation, 'createFileAtomically').mockImplementationOnce(async () => {
+        await fsp.writeFile(target, 'CONCURRENT', 'utf-8');
+        throw Object.assign(new Error('file already exists'), { code: 'EEXIST' });
+      });
+      try {
+        const result = await handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'race.md', content: 'WINNER' },
+          context,
+        );
+        expect(result.isError).toBe(true);
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        await expect(fsp.readFile(target, 'utf-8')).resolves.toBe('CONCURRENT');
+      } finally {
+        createSpy.mockRestore();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('restores a concurrently created in-KB symlink target on index failure after EEXIST fallback (#1529)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-eexist-symlink-rollback-'));
+      await fsp.mkdir(path.join(tempDir, 'alpha'), { recursive: true });
+      const linkPath = path.join(tempDir, 'alpha', 'race.md');
+      const realTarget = path.join(tempDir, 'alpha', 'other.md');
+      await fsp.writeFile(realTarget, 'OTHER_ORIG', 'utf-8');
+      const { manager, updateIndex } = createManager(tempDir);
+      updateIndex.mockRejectedValueOnce(new Error('index boom'));
+      const { context } = createContext(tempDir, manager);
+      const createSpy = jest.spyOn(fileMutation, 'createFileAtomically').mockImplementationOnce(async () => {
+        await fsp.symlink(realTarget, linkPath);
+        throw Object.assign(new Error('file already exists'), { code: 'EEXIST' });
+      });
+      try {
+        const result = await handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'race.md', content: 'WINNER' },
+          context,
+        );
+        expect(result.isError).toBe(true);
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        expect((await fsp.lstat(linkPath)).isSymbolicLink()).toBe(true);
+        await expect(fsp.readFile(realTarget, 'utf-8')).resolves.toBe('OTHER_ORIG');
+      } finally {
+        createSpy.mockRestore();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    itSymlink('acquires the resolved target lock during EEXIST symlink overwrite and rollback (#1556)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-eexist-target-lock-'));
+      await fsp.mkdir(path.join(tempDir, 'alpha'), { recursive: true });
+      const linkPath = path.join(tempDir, 'alpha', 'race.md');
+      const realTarget = path.join(tempDir, 'alpha', 'other.md');
+      const thirdTarget = path.join(tempDir, 'alpha', 'third.md');
+      await fsp.writeFile(realTarget, 'OTHER_ORIG', 'utf-8');
+      await fsp.writeFile(thirdTarget, 'THIRD', 'utf-8');
+      const targetLockPath = await documentMutationLockPath(realTarget);
+      const targetLockTarget = targetLockPath.slice(0, -'.lock'.length);
+      await fsp.mkdir(path.dirname(targetLockTarget), { recursive: true });
+
+      const lockTarget = async (): Promise<() => Promise<void>> =>
+        properLockfile.lock(targetLockTarget, {
+          stale: 30_000,
+          realpath: false,
+          lockfilePath: targetLockPath,
+        });
+
+      const { manager, updateIndex } = createManager(tempDir);
+      const { context } = createContext(tempDir, manager);
+
+      let releaseOverwriteLock: (() => Promise<void>) | undefined;
+      let overwriteTimerDone: Promise<void> | undefined;
+      let overwriteReleaseMs = 0;
+      let overwriteFinishedAt = 0;
+      let releaseRollbackLock: (() => Promise<void>) | undefined;
+      let rollbackTimerDone: Promise<void> | undefined;
+      let rollbackReleaseMs = 0;
+      const createSpy = jest.spyOn(fileMutation, 'createFileAtomically').mockImplementationOnce(async () => {
+        await fsp.symlink(realTarget, linkPath);
+        // Hold `other.md`'s lock while mutating it; the EEXIST fallback must wait
+        // for this lock before snapshotting and overwriting `other.md`.
+        releaseOverwriteLock = await lockTarget();
+        overwriteTimerDone = new Promise<void>((resolve) => {
+          setTimeout(() => {
+            void (async () => {
+              try {
+                await fsp.writeFile(realTarget, 'OTHER_CONCURRENT', 'utf-8');
+                overwriteReleaseMs = Date.now();
+              } finally {
+                await releaseOverwriteLock?.().catch(() => {});
+                releaseOverwriteLock = undefined;
+                resolve();
+              }
+            })();
+          }, 150);
+        });
+        throw Object.assign(new Error('file already exists'), { code: 'EEXIST' });
+      });
+      updateIndex.mockImplementationOnce(async () => {
+        overwriteFinishedAt = Date.now();
+        // Repoint race.md away from other.md so locking documentPath would NOT
+        // lock other.md during rollback, then hold other.md's lock across rollback.
+        await fsp.unlink(linkPath);
+        await fsp.symlink(thirdTarget, linkPath);
+        releaseRollbackLock = await lockTarget();
+        rollbackTimerDone = new Promise<void>((resolve) => {
+          setTimeout(() => {
+            void (async () => {
+              try {
+                await fsp.writeFile(realTarget, 'OTHER_DIRECT', 'utf-8');
+                rollbackReleaseMs = Date.now();
+              } finally {
+                await releaseRollbackLock?.().catch(() => {});
+                releaseRollbackLock = undefined;
+                resolve();
+              }
+            })();
+          }, 150);
+        });
+        throw new Error('index boom');
+      });
+      try {
+        const result = await handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'race.md', content: 'WINNER' },
+          context,
+        );
+        const finishedAt = Date.now();
+        expect(result.isError).toBe(true);
+        expect(overwriteReleaseMs).toBeGreaterThan(0);
+        expect(overwriteFinishedAt).toBeGreaterThanOrEqual(overwriteReleaseMs);
+        expect(rollbackReleaseMs).toBeGreaterThan(0);
+        expect(finishedAt).toBeGreaterThanOrEqual(rollbackReleaseMs);
+        await expect(fsp.readFile(realTarget, 'utf-8')).resolves.toBe('OTHER_DIRECT');
+        await expect(fsp.readFile(thirdTarget, 'utf-8')).resolves.toBe('THIRD');
+        expect(parseTextPayload(result).error.rollback.message).toContain('left the document untouched');
+      } finally {
+        await overwriteTimerDone;
+        await rollbackTimerDone;
+        await releaseOverwriteLock?.().catch(() => {});
+        await releaseRollbackLock?.().catch(() => {});
+        createSpy.mockRestore();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 15000);
+
+    it('rejects handleAddDocument when policy flips to deny while waiting on the document write lock (#1499)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-policy-flip-'));
+      await fsp.mkdir(path.join(tempDir, 'alpha'), { recursive: true });
+      const target = path.join(tempDir, 'alpha', 'denied.md');
+      const policyPath = path.join(tempDir, 'alpha', KB_WRITE_POLICY_FILENAME);
+      const first = createManager(tempDir, 'fake__first');
+      const second = createManager(tempDir, 'fake__second');
+      const firstContext = createContext(tempDir, first.manager).context;
+      const secondContext = createContext(tempDir, second.manager).context;
+
+      let releaseSnapshot!: () => void;
+      const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+      let snapshotReadStarted!: () => void;
+      const snapshotRead = new Promise<void>((resolve) => { snapshotReadStarted = resolve; });
+      const restoreHooks = __setDocumentMutationTestHooksForTests({
+        afterAddDocumentSnapshot: async () => {
+          snapshotReadStarted();
+          await snapshotGate;
+        },
+      });
+
+      const releaseSecondModelLock = await holdLock(second.manager.modelDir);
+      try {
+        const firstPromise = handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'denied.md', content: 'first' },
+          firstContext,
+        );
+        await snapshotRead;
+        // Start the second call while policy is still allow; it passes preflight
+        // and blocks waiting on the document write lock.
+        const secondPromise = handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'denied.md', content: 'second' },
+          secondContext,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await fsp.writeFile(policyPath, '{"mutations":"deny"}\n', 'utf-8');
+        releaseSnapshot();
+
+        const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+        expect(firstResult.isError).toBe(true);
+        expect(secondResult.isError).toBe(true);
+        expect(parseTextPayload(firstResult).error.code).toBe('PERMISSION_DENIED');
+        expect(parseTextPayload(secondResult).error.code).toBe('PERMISSION_DENIED');
+        await expect(exists(target)).resolves.toBe(false);
+      } finally {
+        releaseSnapshot();
+        restoreHooks();
+        await releaseSecondModelLock();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 15000);
+
+    itSymlink('rejects symlink swap outside KB while writeWithoutLock waits on document lock (#1588)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-write-toctou-'));
+      const kbDir = path.join(tempDir, 'alpha');
+      const outsideDir = path.join(tempDir, 'outside');
+      await fsp.mkdir(kbDir, { recursive: true });
+      await fsp.mkdir(outsideDir, { recursive: true });
+      const inKbTarget = path.join(kbDir, 'real.md');
+      const linkPath = path.join(kbDir, 'note.md');
+      const outsideFile = path.join(outsideDir, 'OUTSIDE.txt');
+      await fsp.writeFile(inKbTarget, 'IN_KB', 'utf-8');
+      await fsp.writeFile(outsideFile, 'ORIGINAL_OUTSIDE', 'utf-8');
+      await fsp.symlink(inKbTarget, linkPath);
+
+      const lockPath = await documentMutationLockPath(inKbTarget);
+      const lockTarget = lockPath.slice(0, -'.lock'.length);
+      await fsp.mkdir(path.dirname(lockTarget), { recursive: true });
+      const { manager } = createManager(tempDir);
+      const { context } = createContext(tempDir, manager);
+      const releaseModelLock = await holdLock(manager.modelDir);
+      const releaseDocLock = await properLockfile.lock(lockTarget, {
+        stale: 30_000,
+        realpath: false,
+        lockfilePath: lockPath,
+      });
+      try {
+        const pending = handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'note.md', content: 'OVERWRITTEN OUTSIDE KB\n' },
+          context,
+        );
+        // Wait for prepareWrite() to pass and block on the document write lock.
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await fsp.unlink(linkPath);
+        await fsp.symlink(outsideFile, linkPath);
+        await releaseDocLock();
+
+        const result = await pending;
+        expect(result.isError).toBe(true);
+        expect(parseTextPayload(result).error.code).toBe('PERMISSION_DENIED');
+        await expect(fsp.readFile(outsideFile, 'utf-8')).resolves.toBe('ORIGINAL_OUTSIDE');
+        await expect(fsp.readFile(inKbTarget, 'utf-8')).resolves.toBe('IN_KB');
+      } finally {
+        await releaseDocLock().catch(() => {});
+        await releaseModelLock();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 15000);
+
+    itSymlink('rejects parent-directory symlink swap while delete_document waits on document lock (#1589)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-delete-toctou-'));
+      const kbDir = path.join(tempDir, 'alpha');
+      const subDir = path.join(kbDir, 'sub');
+      const backupDir = path.join(tempDir, 'sub-backup');
+      const outsideDir = path.join(tempDir, 'outside-dir');
+      await fsp.mkdir(subDir, { recursive: true });
+      await fsp.mkdir(outsideDir, { recursive: true });
+      const docPath = path.join(subDir, 'doc.md');
+      const outsideFile = path.join(outsideDir, 'doc.md');
+      await fsp.writeFile(docPath, 'IN_KB', 'utf-8');
+      await fsp.writeFile(outsideFile, 'OUTSIDE_KEEP', 'utf-8');
+
+      const lockPath = await documentMutationLockPath(docPath);
+      const lockTarget = lockPath.slice(0, -'.lock'.length);
+      await fsp.mkdir(path.dirname(lockTarget), { recursive: true });
+      const { manager } = createManager(tempDir);
+      const { context } = createContext(tempDir, manager);
+      const releaseModelLock = await holdLock(manager.modelDir);
+      const releaseDocLock = await properLockfile.lock(lockTarget, {
+        stale: 30_000,
+        realpath: false,
+        lockfilePath: lockPath,
+      });
+      try {
+        const pending = handleDeleteDocument(
+          { knowledge_base_name: 'alpha', path: 'sub/doc.md' },
+          context,
+        );
+        // Wait for resolveKbPath() to pass and block on the document write lock.
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await fsp.rename(subDir, backupDir);
+        await fsp.symlink(outsideDir, subDir, 'dir');
+        await releaseDocLock();
+
+        const result = await pending;
+        expect(result.isError).toBe(true);
+        expect(parseTextPayload(result).error.code).toBe('PERMISSION_DENIED');
+        await expect(fsp.readFile(outsideFile, 'utf-8')).resolves.toBe('OUTSIDE_KEEP');
+        await expect(fsp.readFile(path.join(backupDir, 'doc.md'), 'utf-8')).resolves.toBe('IN_KB');
+      } finally {
+        await releaseDocLock().catch(() => {});
+        await releaseModelLock();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 15000);
+
+    itSymlink('rejects parent-directory symlink swap to missing outside file in writeWithoutLock (#1588)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-write-parent-toctou-'));
+      const kbDir = path.join(tempDir, 'alpha');
+      const subDir = path.join(kbDir, 'sub');
+      const backupDir = path.join(tempDir, 'sub-backup');
+      const outsideDir = path.join(tempDir, 'outside-dir');
+      await fsp.mkdir(subDir, { recursive: true });
+      await fsp.mkdir(outsideDir, { recursive: true });
+      const docPath = path.join(subDir, 'note.md');
+      const outsideFile = path.join(outsideDir, 'note.md');
+      await fsp.writeFile(docPath, 'IN_KB', 'utf-8');
+
+      const lockPath = await documentMutationLockPath(docPath);
+      const lockTarget = lockPath.slice(0, -'.lock'.length);
+      await fsp.mkdir(path.dirname(lockTarget), { recursive: true });
+      const { manager } = createManager(tempDir);
+      const { context } = createContext(tempDir, manager);
+      const releaseModelLock = await holdLock(manager.modelDir);
+      const releaseDocLock = await properLockfile.lock(lockTarget, {
+        stale: 30_000,
+        realpath: false,
+        lockfilePath: lockPath,
+      });
+      try {
+        const pending = handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'sub/note.md', content: 'PWNED_OUTSIDE\n' },
+          context,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await fsp.rename(subDir, backupDir);
+        await fsp.symlink(outsideDir, subDir, 'dir');
+        await releaseDocLock();
+
+        const result = await pending;
+        expect(result.isError).toBe(true);
+        expect(parseTextPayload(result).error.code).toBe('PERMISSION_DENIED');
+        await expect(exists(outsideFile)).resolves.toBe(false);
+        await expect(fsp.readFile(path.join(backupDir, 'note.md'), 'utf-8')).resolves.toBe('IN_KB');
+      } finally {
+        await releaseDocLock().catch(() => {});
+        await releaseModelLock();
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 15000);
+
+    itSymlink('preserves pre-existing empty symlink-target directory on create rollback (#1588)', async () => {
+      const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-mcp-mutations-rollback-linkdir-'));
+      const kbDir = path.join(tempDir, 'alpha');
+      const realDir = path.join(kbDir, 'realdir');
+      const linkDir = path.join(kbDir, 'linkdir');
+      await fsp.mkdir(realDir, { recursive: true });
+      await fsp.symlink(realDir, linkDir, 'dir');
+
+      const { manager, updateIndex } = createManager(tempDir);
+      updateIndex.mockRejectedValueOnce(new Error('index boom'));
+      const { context } = createContext(tempDir, manager);
+      try {
+        const result = await handleAddDocument(
+          { knowledge_base_name: 'alpha', path: 'linkdir/note.md', content: 'TEMP' },
+          context,
+        );
+        expect(result.isError).toBe(true);
+        expect(parseTextPayload(result).error.rollback.succeeded).toBe(true);
+        await expect(exists(path.join(realDir, 'note.md'))).resolves.toBe(false);
+        await expect(exists(realDir)).resolves.toBe(true);
+        expect((await fsp.lstat(linkDir)).isSymbolicLink()).toBe(true);
+      } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 15000);
   });
 });

@@ -22,11 +22,13 @@ import {
   INDEX_INTEGRITY_MANIFEST_SCHEMA_VERSION,
   parseIndexVersionDirName,
   repairIndexPointer,
+  resolveIndexVersionDirNameFromLinkTarget,
   resolveIndexVersionRetention,
   type IndexIntegrityManifest,
 } from './faiss-store-layout.js';
 import { HNSW_INDEX_FILENAME } from './hnsw-index-adapter.js';
 import {
+  indexTypeFilePath,
   modelDir,
   modelsRoot,
   readModelIndexStorage,
@@ -276,10 +278,8 @@ async function verifyModelVersions(args: {
   denseChunksByKb: Record<string, number>;
 }): Promise<void> {
   let storage;
-  let modelIndexType: SearchIndexType;
   try {
     storage = await readModelIndexStorage(args.modelId);
-    modelIndexType = await readStoredIndexType(args.modelId);
   } catch (err) {
     args.findings.push({
       severity: 'corruption',
@@ -288,6 +288,18 @@ async function verifyModelVersions(args: {
       detail: (err as Error).message,
     });
     return;
+  }
+
+  let modelIndexType: SearchIndexType | null = null;
+  try {
+    modelIndexType = await readStoredIndexType(args.modelId);
+  } catch (err) {
+    args.findings.push({
+      severity: 'corruption',
+      code: 'INDEX_TYPE_UNREADABLE',
+      path: indexTypeFilePath(args.modelId),
+      detail: (err as Error).message,
+    });
   }
 
   const selected = storage.versions.filter((version) => args.allVersions || version.active);
@@ -326,7 +338,7 @@ async function verifyVersionDir(
   version: string,
   active: boolean,
   versionPath: string,
-  modelIndexType: SearchIndexType,
+  modelIndexType: SearchIndexType | null,
   findings: IntegrityFinding[],
 ): Promise<IntegrityVersionReport> {
   const docstorePath = path.join(versionPath, 'docstore.json');
@@ -360,7 +372,7 @@ async function verifyVersionDir(
 
   const indexFilename = manifest !== null
     ? indexFilenameForManifest(manifest)
-    : indexFilenameForBackend(backendForIndexType(modelIndexType));
+    : indexFilenameForBackend(backendForIndexType(modelIndexType ?? 'flat'));
   const indexPath = path.join(versionPath, indexFilename);
 
   report.faiss_sha256 = await verifyHashedFile({
@@ -718,7 +730,18 @@ async function verifyHashSidecar(
     });
     return;
   }
-  const actual = await calculateSHA256(sourcePath);
+  let actual: string;
+  try {
+    actual = await calculateSHA256(sourcePath);
+  } catch (err) {
+    findings.push({
+      severity: 'corruption',
+      code: 'SOURCE_FILE_UNREADABLE',
+      path: sourcePath,
+      detail: `unable to read source file for hash check: ${(err as Error).message}`,
+    });
+    return;
+  }
   if (actual !== expected) {
     findings.push({
       severity: 'drift',
@@ -747,7 +770,18 @@ async function verifyChunkManifest(
     });
     return;
   }
-  const actual = await calculateSHA256(sourcePath);
+  let actual: string;
+  try {
+    actual = await calculateSHA256(sourcePath);
+  } catch (err) {
+    findings.push({
+      severity: 'corruption',
+      code: 'SOURCE_FILE_UNREADABLE',
+      path: sourcePath,
+      detail: `unable to read source file for hash check: ${(err as Error).message}`,
+    });
+    return;
+  }
   if (manifest.source_sha256 !== actual) {
     findings.push({
       severity: 'drift',
@@ -786,10 +820,12 @@ async function verifyRetentionDrift(
   const modelPath = modelDir(modelId);
   let active: string | null = null;
   try {
-    active = await fsp.readlink(path.join(modelPath, 'index'));
+    const rawTarget = await fsp.readlink(path.join(modelPath, 'index'));
+    active = resolveIndexVersionDirNameFromLinkTarget(modelPath, rawTarget);
   } catch {
     return;
   }
+  if (active === null) return;
   const entries = await fsp.readdir(modelPath).catch(() => []);
   const versions = entries
     .filter((entry) => parseIndexVersionDirName(entry) !== null)

@@ -25,7 +25,10 @@ import { excludesLlmContext, readLlmContextPolicy } from './sensitivity-policy.j
 // dispatch, hashing) runs for real under mutation. injection-guard and redaction
 // stay unmocked — their deterministic output is part of what we assert.
 jest.mock('./llm-client.js', () => ({ callChatCompletion: jest.fn() }));
-jest.mock('./config/llm-provider.js', () => ({ resolveLlmProvider: jest.fn() }));
+jest.mock('./config/llm-provider.js', () => ({
+  ...jest.requireActual<typeof import('./config/llm-provider.js')>('./config/llm-provider.js'),
+  resolveLlmProvider: jest.fn(),
+}));
 jest.mock('./sensitivity-policy.js', () => ({
   excludesLlmContext: jest.fn(),
   readLlmContextPolicy: jest.fn(),
@@ -245,6 +248,72 @@ describe('normalizeJudgeResponse — drop→keep downgrade (hallucinated drop gu
       const result = normalizeJudgeResponse(response(content), [CAND_A]);
       expect(result.verdicts).toEqual([
         { id: 'cand-a', decision: 'keep', reason, downgraded: true },
+      ]);
+    }
+  });
+
+  it('downgrades drops whose Russian or Japanese reasons share only stop words or short function words (#1529)', () => {
+    const ruCandidate = {
+      id: 'cand-ru',
+      content: 'Это не руководство по настройке базы данных, но там есть детали.',
+      metadata: {},
+    };
+    const ruResult = normalizeJudgeResponse(
+      response(JSON.stringify({
+        overall: 'partial',
+        verdicts: [{ id: 'cand-ru', decision: 'drop', reason: 'не по это но' }],
+      })),
+      [ruCandidate],
+    );
+    expect(ruResult.verdicts).toEqual([
+      { id: 'cand-ru', decision: 'keep', reason: 'не по это но', downgraded: true },
+    ]);
+
+    const jaCandidate = {
+      id: 'cand-ja',
+      content: 'これは重要な設定ですが、この手順ではありません。',
+      metadata: {},
+    };
+    const jaResult = normalizeJudgeResponse(
+      response(JSON.stringify({
+        overall: 'partial',
+        verdicts: [{ id: 'cand-ja', decision: 'drop', reason: 'これはありません' }],
+      })),
+      [jaCandidate],
+    );
+    expect(jaResult.verdicts).toEqual([
+      { id: 'cand-ja', decision: 'keep', reason: 'これはありません', downgraded: true },
+    ]);
+
+    const jaRealOverlap = normalizeJudgeResponse(
+      response(JSON.stringify({
+        overall: 'partial',
+        verdicts: [{ id: 'cand-ja', decision: 'drop', reason: '設定の話題ではない' }],
+      })),
+      [jaCandidate],
+    );
+    expect(jaRealOverlap.verdicts).toEqual([
+      { id: 'cand-ja', decision: 'drop', reason: '設定の話題ではない' },
+    ]);
+  });
+
+  it('keeps 2-character overlap terms in Hangul, Greek, Arabic, and Hebrew (#1556)', () => {
+    const cases = [
+      { id: 'ko', content: '이 문서는 서버 설정 안내입니다.', reason: '설정 무관' },
+      { id: 'el', content: 'Αυτή η σελίδα περιγράφει γη και νερό.', reason: 'γη άσχετο' },
+      { id: 'ar', content: 'هذا المستند يشرح حق الوصول للنظام.', reason: 'حق غير مرتبط' },
+      { id: 'he', content: 'המסמך הזה מתאר דף הגדרות חדש.', reason: 'דף לא קשור' },
+    ];
+    for (const item of cases) {
+      const result = normalizeJudgeResponse(
+        response(JSON.stringify({
+          overall: 'partial',
+          verdicts: [{ id: item.id, decision: 'drop', reason: item.reason }],
+        })),
+        [{ id: item.id, content: item.content, metadata: {} }],
+      );
+      expect(result.verdicts).toEqual([
+        { id: item.id, decision: 'drop', reason: item.reason },
       ]);
     }
   });
@@ -765,13 +834,34 @@ describe('judgeRelevance orchestration (issue #1028 mutation coverage)', () => {
     // Split so secret scanners (gitleaks / detect-secrets) don't flag this
     // synthetic AWS-shaped fixture; the runtime value still matches redactSecrets.
     const SECRET = 'AKIA' + '0123456789ABCDEF';
+    const { callChatCompletion: actualCallChatCompletion } =
+      jest.requireActual<typeof import('./llm-client.js')>('./llm-client.js');
+
+    let capturedBody: { messages: Array<{ role: string; content: string }> } | undefined;
+
+    beforeEach(() => {
+      capturedBody = undefined;
+      mockCallChatCompletion.mockImplementation((opts) =>
+        actualCallChatCompletion(
+          { ...opts, retry: false },
+          async (_url, init) => {
+            capturedBody = JSON.parse(String(init?.body ?? '{}')) as {
+              messages: Array<{ role: string; content: string }>;
+            };
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: JSON.stringify({ overall: 'relevant', verdicts: [] }) } }] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          },
+        ),
+      );
+    });
 
     it('redacts secrets in outbound messages when redaction is enabled', async () => {
       mockResolveLlmProvider.mockReturnValue(provider(true)); // remote → redaction on
       const candidates = [candidate('cand-a', `leaked ${SECRET} token`, { source: '/kb/note.md' })];
       await judgeRelevance(judgeOptions({ candidates }));
-      const [callOpts] = mockCallChatCompletion.mock.calls[0];
-      const joined = callOpts.messages.map((m) => m.content).join('\n');
+      const joined = capturedBody!.messages.map((m) => m.content).join('\n');
       expect(joined).toContain('[REDACTED]');
       expect(joined).not.toContain(SECRET);
     });
@@ -782,20 +872,18 @@ describe('judgeRelevance orchestration (issue #1028 mutation coverage)', () => {
       // #1348 — judgeOptions' default http://judge.local endpoint counts as
       // remote egress; a loopback endpoint keeps the verbatim local path.
       await judgeRelevance(judgeOptions({ candidates, endpoint: 'http://127.0.0.1:8080/v1' }));
-      const [callOpts] = mockCallChatCompletion.mock.calls[0];
-      const joined = callOpts.messages.map((m) => m.content).join('\n');
+      const joined = capturedBody!.messages.map((m) => m.content).join('\n');
       expect(joined).toContain(SECRET);
     });
 
     it('honours the KB_ASK_REDACT_OUTBOUND env override over a local provider', async () => {
       // provider is local (redaction off by default) but the env override forces it
-      // on — proving judgeRelevance resolves redaction from the real process.env.
+      // on — proving central callChatCompletion redaction reads the real process.env.
       mockResolveLlmProvider.mockReturnValue(provider(false));
       process.env.KB_ASK_REDACT_OUTBOUND = 'on';
       const candidates = [candidate('cand-a', `leaked ${SECRET} token`, { source: '/kb/note.md' })];
       await judgeRelevance(judgeOptions({ candidates }));
-      const [callOpts] = mockCallChatCompletion.mock.calls[0];
-      const joined = callOpts.messages.map((m) => m.content).join('\n');
+      const joined = capturedBody!.messages.map((m) => m.content).join('\n');
       expect(joined).toContain('[REDACTED]');
       expect(joined).not.toContain(SECRET);
     });
@@ -804,14 +892,13 @@ describe('judgeRelevance orchestration (issue #1028 mutation coverage)', () => {
       mockResolveLlmProvider.mockReturnValue(provider(true)); // redaction on
       const candidates = [candidate('cand-a', `leaked ${SECRET} token`, { source: '/kb/note.md' })];
       const result = await judgeRelevance(judgeOptions({ candidates }));
-      const [callOpts] = mockCallChatCompletion.mock.calls[0];
       const expectedHash = createHash('sha256')
-        .update(JSON.stringify(callOpts.messages), 'utf-8')
+        .update(JSON.stringify(capturedBody!.messages), 'utf-8')
         .digest('hex')
         .slice(0, 16);
       // the hash covers the post-redaction payload, not the pre-redaction one.
       expect(result.promptHash).toBe(expectedHash);
-      expect(JSON.stringify(callOpts.messages)).not.toContain(SECRET);
+      expect(JSON.stringify(capturedBody!.messages)).not.toContain(SECRET);
     });
   });
 });
@@ -844,7 +931,7 @@ describe('resolveJudgeRedactionEnabled', () => {
     },
   );
 
-  it('falls back to the provider remote flag for an unrecognized override', () => {
+  it('fails closed to true for an unrecognized override regardless of provider (#1572)', () => {
     mockResolveLlmProvider.mockReturnValue(provider(true));
     expect(
       resolveJudgeRedactionEnabled({ KB_ASK_REDACT_OUTBOUND: 'maybe' } as NodeJS.ProcessEnv),
@@ -852,7 +939,7 @@ describe('resolveJudgeRedactionEnabled', () => {
     mockResolveLlmProvider.mockReturnValue(provider(false));
     expect(
       resolveJudgeRedactionEnabled({ KB_ASK_REDACT_OUTBOUND: 'maybe' } as NodeJS.ProcessEnv),
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it('falls back to the provider remote flag when the override is empty or absent', () => {
@@ -911,5 +998,35 @@ describe('resolveJudgeRedactionEnabled — remote endpoint detection (issue #134
         KB_ASK_REDACT_OUTBOUND: 'on',
       } as NodeJS.ProcessEnv),
     ).toBe(true);
+  });
+
+  it('supports non-ASCII overlap terms when validating drop reasons (#1513)', () => {
+    const cjk = candidate('cjk#0', 'このドキュメントは東京の天気を説明します。');
+    const cyrillic = candidate('cyr#0', 'Этот документ описывает миграцию базы данных.');
+    const content = JSON.stringify({
+      overall: 'partial',
+      verdicts: [
+        { id: 'cjk#0', decision: 'drop', reason: '東京 のみ' },
+        { id: 'cyr#0', decision: 'drop', reason: 'миграцию нерелевантно' },
+      ],
+    });
+
+    const result = normalizeJudgeResponse(response(content), [cjk, cyrillic]);
+
+    expect(result.verdicts).toEqual([
+      { id: 'cjk#0', decision: 'drop', reason: '東京 のみ' },
+      { id: 'cyr#0', decision: 'drop', reason: 'миграцию нерелевантно' },
+    ]);
+
+    const unrelated = normalizeJudgeResponse(
+      response(JSON.stringify({
+        overall: 'partial',
+        verdicts: [{ id: 'cjk#0', decision: 'drop', reason: '猫が走る' }],
+      })),
+      [cjk],
+    );
+    expect(unrelated.verdicts).toEqual([
+      { id: 'cjk#0', decision: 'keep', reason: '猫が走る', downgraded: true },
+    ]);
   });
 });

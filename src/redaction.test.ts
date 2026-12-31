@@ -133,11 +133,11 @@ describe('redactSecrets', () => {
     expect(redactSecrets('config passwd="visible-value"').text).toBe('config passwd="[REDACTED]"');
   });
 
-  it('enforces the Bearer token 12-character floor and is case-sensitive', () => {
+  it('enforces the Bearer token 12-character floor case-insensitively', () => {
     expect(redactSecrets('use Bearer 12345678901 here').text).toBe('use Bearer 12345678901 here');
     expect(redactSecrets('use Bearer 123456789012 here').text).toBe('use Bearer [REDACTED] here');
     expect(redactSecrets('use bearer abcdefghijklmno here').text).toBe(
-      'use bearer abcdefghijklmno here',
+      'use bearer [REDACTED] here',
     );
   });
 
@@ -328,6 +328,11 @@ const CATEGORY_PARITY: Record<SecretFindingCategory, ParityCase> = {
     sample: `ghp_${'a'.repeat(36)}`, // pragma: allowlist secret
     secret: `ghp_${'a'.repeat(36)}`, // pragma: allowlist secret
   },
+  provider_token: {
+    mirrored: true,
+    sample: `sk-proj-${'a'.repeat(24)}`, // pragma: allowlist secret
+    secret: `sk-proj-${'a'.repeat(24)}`, // pragma: allowlist secret
+  },
   jwt: {
     mirrored: true,
     sample:
@@ -348,6 +353,21 @@ const CATEGORY_PARITY: Record<SecretFindingCategory, ParityCase> = {
     mirrored: true,
     sample: 'Bearer aB3xY9zK1mNpQ2rS4tU6vW8dE0fG',
     secret: 'aB3xY9zK1mNpQ2rS4tU6vW8dE0fG',
+  },
+  authorization_header: {
+    mirrored: true,
+    sample: `Authorization: Basic ${Buffer.from('user:password').toString('base64').replace(/=+$/, '')}`,
+    secret: Buffer.from('user:password').toString('base64').replace(/=+$/, ''),
+  },
+  cookie_header: {
+    mirrored: true,
+    sample: 'Cookie: sessionid=abc123def456',
+    secret: 'sessionid=abc123def456',
+  },
+  credential_url: {
+    mirrored: true,
+    sample: `https://${['alice', 's3cretpass'].join(':')}@example.com/repo.git`,
+    secret: ['alice', 's3cretpass'].join(':'),
   },
   azure_storage_key: {
     mirrored: true,
@@ -407,6 +427,10 @@ describe('redactSecrets — bounded patterns stay near-linear (issue #1348)', ()
       'sentinel-prefix collision run with chains (#1456)',
       'token: pwd: secretVal123 ' + '\u0000kb-chain-value-' + 'x'.repeat(200_000),
     ],
+    [
+      'repeated unclosed PEM BEGIN headers (#1500)',
+      '-----BEGIN PRIVATE KEY-----\n'.repeat(16_000), // pragma: allowlist secret gitleaks:allow
+    ],
   ])('completes within budget on %s', (_label, input) => {
     const startedAt = Date.now();
     redactSecrets(input);
@@ -441,11 +465,9 @@ describe('redactSecrets — bare token/pwd and quoted passphrases (issue #1348)'
     expect(text).not.toContain('Ab3xY9kL2mN5pQ8rS1tU');
     expect(text).toContain('PASSWORD="[REDACTED]"');
     expect(text).toContain('export SECRET="[REDACTED]"');
-    // Bare TOKEN=/PWD= lines are the new dotenv coverage; bare PASSWORD=/SECRET=
-    // keep their original key_value_secret attribution (dotenv still requires
-    // an identifier prefix for the pre-existing keyword set).
-    expect(summary.by_type.dotenv_secret).toBeGreaterThanOrEqual(2);
-    expect(summary.by_type.key_value_secret).toBeGreaterThanOrEqual(2);
+    // Bare ALL_CAPS dotenv keywords (PASSWORD, SECRET, TOKEN, PWD, etc.) are
+    // scrubbed by dotenv_secret (#1563, #1572).
+    expect(summary.by_type.dotenv_secret).toBeGreaterThanOrEqual(4);
   });
 
   it('redacts an unquoted multi-word dotenv value to end of line', () => {
@@ -657,7 +679,8 @@ describe('redactSecrets — chained secret keys (issue #1383)', () => {
       return out;
     };
     const keys = ['api_key', 'password', 'secret', 'client_secret', 'cookie', 'token', 'pwd', 'session_token', 'mytoken', 'PWD', 'TOKEN'];
-    const seps = [': ', '=', ':', ':\n  ', ': \n', '=\n', '=\n  '];
+    // Strict zero-diff parity with the frozen pre-#1579 snapshot for all non-`=\n` separators.
+    const seps = [': ', '=', ':', ':\n  ', ': \n'];
     const fragments = ['Token', 'pwd', 'secret', 'password', '=', ':', '=', ':'];
     const pem = (): string =>
       ['-----BEGIN ' + pick(['', 'RSA ', 'EC ']) + 'PRIVATE KEY-----', word(40), word(40), '-----END PRIVATE KEY-----'].join('\n'); // gitleaks:allow
@@ -694,6 +717,26 @@ describe('redactSecrets — chained secret keys (issue #1383)', () => {
       }
     }
     expect(checked).toBeGreaterThan(2000);
+
+    // Issue #1579 — verify non-assignment secret values after both unindented
+    // `=\n` and indented `=\n  ` remain redacted (never rely on a whole-input
+    // allowlist).
+    for (const key of ['PASSWORD', 'TOKEN', 'PWD', 'api_key', 'client_secret', 'secret']) {
+      for (const sep of ['=\n', '=\n  ']) {
+        for (const secret of [
+          'SGVsbG8gd29ybGQ=',
+          'sk_live_abc123=',
+          'app_secret12345=',
+          'SGVsbG_d29ybGQ=',
+          'FOO_BAR_BAZ_12345=',
+          'Bearer abcdefghijklmnop',
+        ]) {
+          const out = redactSecrets(`${key}${sep}${secret}`).text;
+          const needle = secret.startsWith('Bearer ') ? 'abcdefghijklmnop' : secret;
+          expect(out).not.toContain(needle);
+        }
+      }
+    }
   });
 
   it('redacts the value behind seeded random chains of 2-4 keys', () => {
@@ -904,5 +947,266 @@ describe('redactSecrets — chained secret keys (issue #1383)', () => {
     expect(innerEndRes.text.includes('TRAILING_AFTER_INNER_END_1234567890')).toBe(
       innerEndMain.text.includes('TRAILING_AFTER_INNER_END_1234567890'),
     );
+  });
+
+  it('redacts escaped quotes, nested JSON secrets, multiline/YAML scalars, dotenv quotes, and encrypted/indented truncated PEMs (#1501)', () => {
+    // 1. Escaped quotes in json_secret, key_value_secret, and chained values.
+    const jsonEscaped = '{"api_key":"abc\\"FAKE_JSON_TAIL_12345"}';
+    expect(redactSecrets(jsonEscaped).text).toBe('{"api_key":"[REDACTED]"}');
+
+    const chainedEscaped = 'token: pwd: "abc\\"FAKE_CHAIN_TAIL_12345"';
+    expect(redactSecrets(chainedEscaped).text).not.toContain('FAKE_CHAIN_TAIL_12345');
+
+    const singleEscaped = "password: 'abc\\'FAKE_SINGLE_TAIL_12345'";
+    expect(redactSecrets(singleEscaped).text).toBe("password: '[REDACTED]'");
+
+    // 2. Nested JSON-escaped payloads (depth 1 and depth 2).
+    const nested1 = JSON.stringify({ payload: JSON.stringify({ api_key: 'NESTED_SECRET_12345' }) });
+    expect(redactSecrets(nested1).text).not.toContain('NESTED_SECRET_12345');
+    expect(redactSecrets(nested1).text).toContain('[REDACTED]');
+
+    const nestedWithEscapedQuote = JSON.stringify({
+      payload: JSON.stringify({ api_key: 'abc"NESTED_QUOTE_TAIL_67890' }),
+    });
+    expect(redactSecrets(nestedWithEscapedQuote).text).not.toContain('NESTED_QUOTE_TAIL_67890');
+
+    const nested2 = JSON.stringify({
+      outer: JSON.stringify({ inner: JSON.stringify({ api_key: 'DEEP_NESTED_SECRET_99' }) }),
+    });
+    expect(redactSecrets(nested2).text).not.toContain('DEEP_NESTED_SECRET_99');
+
+    // 3. Unclosed/multiline quoted key_value_secret.
+    const multilineUnclosed = 'password: "line1\nMULTILINE_SECRET_BODY"';
+    expect(redactSecrets(multilineUnclosed).text).not.toContain('MULTILINE_SECRET_BODY');
+    const multilineTrulyUnclosed = 'password: "line1\nUNCLOSED_SECRET_BODY\n\nkeep paragraph';
+    const multilineRes = redactSecrets(multilineTrulyUnclosed).text;
+    expect(multilineRes).not.toContain('UNCLOSED_SECRET_BODY');
+    expect(multilineRes).toContain('keep paragraph');
+
+    // 4. YAML literal and folded block scalars.
+    const yamlLiteral = 'password: |\n  YAML_LINE_ONE\n  YAML_LINE_TWO\nother: safe';
+    const yamlLiteralRes = redactSecrets(yamlLiteral).text;
+    expect(yamlLiteralRes).not.toContain('YAML_LINE_ONE');
+    expect(yamlLiteralRes).not.toContain('YAML_LINE_TWO');
+    expect(yamlLiteralRes).toContain('other: safe');
+
+    const yamlFolded = 'secret: >-\n  FOLDED_ONE\n\n  FOLDED_TWO\n\nnext: ok';
+    const yamlFoldedRes = redactSecrets(yamlFolded).text;
+    expect(yamlFoldedRes).not.toContain('FOLDED_ONE');
+    expect(yamlFoldedRes).not.toContain('FOLDED_TWO');
+    expect(yamlFoldedRes).toContain('next: ok');
+
+    // 5. Dotenv escaped quotes and unquoted values with quote chars.
+    expect(redactSecrets('FOO_SECRET="abc\\"DOTENV_TAIL_123"').text).toBe('FOO_SECRET="[REDACTED]"');
+    expect(redactSecrets('FOO_SECRET=abc"DOTENV_UNQUOTED_123').text).toBe('FOO_SECRET=[REDACTED]');
+    expect(redactSecrets('FOO_SECRET=""DOTENV_EMPTY_PREFIX_123').text).toBe('FOO_SECRET=[REDACTED]');
+    expect(redactSecrets('TOKEN=abc"12345678').text).toBe('TOKEN=[REDACTED]');
+
+    // 6. Encrypted and indented/blockquoted truncated PEM blocks.
+    const encPem = [
+      '-----BEGIN RSA PRIVATE KEY-----', // pragma: allowlist secret gitleaks:allow
+      'Proc-Type: 4,ENCRYPTED',
+      'DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF',
+      '',
+      'MIIEpAIBAAKCAQEA7uJ0j9mFq3Lr8sVt',
+    ].join('\n');
+    const encRes = redactSecrets(encPem).text;
+    expect(encRes).not.toContain('DEK-Info');
+    expect(encRes).not.toContain('MIIEpAIBAAKCAQEA');
+
+    const indentedPem = [
+      'key: |',
+      '  -----BEGIN RSA PRIVATE KEY-----', // pragma: allowlist secret gitleaks:allow
+      '  MIIEpAIBAAKCAQEA7uJ0j9mFq3Lr8sVt',
+      '  c2gtZWQyNTUxOQAAACD7uJ0j9mFq3Lr8',
+    ].join('\n');
+    const indentedRes = redactSecrets(indentedPem).text;
+    expect(indentedRes).not.toContain('MIIEpAIBAAKCAQEA');
+    expect(indentedRes).not.toContain('c2gtZWQyNTUxOQ');
+
+    const quotedPem = [
+      '> -----BEGIN RSA PRIVATE KEY-----', // pragma: allowlist secret gitleaks:allow
+      '> Proc-Type: 4,ENCRYPTED',
+      '> DEK-Info: AES-256-CBC,AABBCCDD',
+      '>',
+      '> MIIEpAIBAAKCAQEA7uJ0j9mFq3Lr8sVt',
+    ].join('\n');
+    const quotedRes = redactSecrets(quotedPem).text;
+    expect(quotedRes).not.toContain('DEK-Info');
+    expect(quotedRes).not.toContain('MIIEpAIBAAKCAQEA');
+  });
+
+  it('redacts private_key, private-key, bare PRIVATE_KEY=, YAML blocks, and multiline values (#1563)', () => {
+    expect(redactSecrets('PRIVATE_KEY=supersecretvalue123').text).toBe('PRIVATE_KEY=[REDACTED]');
+    expect(redactSecrets('export PRIVATE_KEY="multi word secret"').text).toBe('export PRIVATE_KEY="[REDACTED]"');
+    expect(redactSecrets('PRIVATE_KEY=multi word secret tail').text).toBe('PRIVATE_KEY=[REDACTED]');
+    expect(redactSecrets('"private_key": "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"').text).toBe( // pragma: allowlist secret gitleaks:allow
+      '"private_key": "[REDACTED]"',
+    );
+    expect(redactSecrets('private_key: "secret-val"').text).toBe('private_key: "[REDACTED]"');
+    expect(redactSecrets('private-key: "secret-val"').text).toBe('private-key: "[REDACTED]"');
+    expect(redactSecrets('private-key: unquoted-secret').text).toBe('private-key: [REDACTED]');
+    const nested = JSON.stringify({ payload: JSON.stringify({ private_key: 'NESTED_PRIV_KEY_SECRET' }) });
+    expect(redactSecrets(nested).text).not.toContain('NESTED_PRIV_KEY_SECRET');
+    const yamlBlock = 'private_key: |\n  supersecretline1\n  supersecretline2\nnext: ok';
+    const yamlRes = redactSecrets(yamlBlock).text;
+    expect(yamlRes).not.toContain('supersecretline1');
+    expect(yamlRes).not.toContain('supersecretline2');
+    expect(yamlRes).toContain('next: ok');
+    const multiline = 'private_key: "line1\nMULTILINE_PRIV_KEY"';
+    expect(redactSecrets(multiline).text).not.toContain('MULTILINE_PRIV_KEY');
+    expect(redactSecrets('token: private_key: chainedPrivKey123').text).not.toContain('chainedPrivKey123'); // pragma: allowlist secret gitleaks:allow
+    // Scanner parity on key_value_secret shapes.
+    expect(detectSecretsInText('PRIVATE_KEY=supersecretvalue123').map((f) => f.category)).toContain('key_value_secret');
+  });
+
+  it('redacts unquoted [REDACTED]-prefixed secrets while leaving standalone [REDACTED] untouched (#1564)', () => {
+    expect(redactSecrets('password: [REDACTED]myRealPass123').text).toBe('password: [REDACTED]');
+    expect(redactSecrets('SECRET=[REDACTED]realSecretValue123').text).toBe('SECRET=[REDACTED]');
+    expect(redactSecrets('token=[REDACTED]realToken12345').text).toBe('token=[REDACTED]');
+    expect(redactSecrets('pwd=[REDACTED]realPass12345').text).toBe('pwd=[REDACTED]');
+    expect(redactSecrets('password: [REDACTED]').text).toBe('password: [REDACTED]');
+    expect(redactSecrets('password: [REDACTED] trailing').text).toBe('password: [REDACTED] trailing');
+    expect(redactSecrets('{"password": [REDACTED]}').text).toBe('{"password": [REDACTED]}');
+    expect(redactSecrets('password: [REDACTED], next: ok').text).toBe('password: [REDACTED], next: ok');
+    expect(redactSecrets('token=[REDACTED]').summary.by_type.key_value_secret ?? 0).toBe(0);
+  });
+
+  it('redacts quoted Cookie headers, bare PASSWORD=, Bearer with =, and Authorization: Token (#1572)', () => {
+    expect(redactSecrets('curl -H "Cookie: a=1; session=realSessionToken999"').text).toBe(
+      'curl -H "Cookie: [REDACTED]"',
+    );
+    expect(redactSecrets("curl -H 'Cookie: a=1; session=realSessionToken999'").text).toBe(
+      "curl -H 'Cookie: [REDACTED]'",
+    );
+    expect(redactSecrets('curl -H "Cookie: [REDACTED]"').text).toBe('curl -H "Cookie: [REDACTED]"');
+    expect(redactSecrets('curl -H "Cookie: [REDACTED]session=realSessionToken999"').text).toBe(
+      'curl -H "Cookie: [REDACTED]"',
+    );
+    expect(redactSecrets('PASSWORD=correct horse battery staple').text).toBe('PASSWORD=[REDACTED]');
+    expect(redactSecrets('Bearer ab=cdefghijklmnop').text).toBe('Bearer [REDACTED]');
+    expect(redactSecrets('Authorization: Token myopaqueapitoken12345').text).toBe(
+      'Authorization: Token [REDACTED]',
+    );
+    expect(redactSecrets('Bearer abcdefghijk=').text).toBe('Bearer [REDACTED]');
+  });
+
+  it('preserves subsequent lines after empty dotenv secret assignments (#1579)', () => {
+    expect(redactSecrets('FOO_SECRET=\nDEBUG=1').text).toBe('FOO_SECRET=\nDEBUG=1');
+    expect(redactSecrets('PASSWORD=\nDEBUG=1').text).toBe('PASSWORD=\nDEBUG=1');
+    expect(redactSecrets('FOO_SECRET=   \nDEBUG=1').text).toBe('FOO_SECRET=   \nDEBUG=1');
+    expect(redactSecrets('PASSWORD=\t\r\nDEBUG=1').text).toBe('PASSWORD=\t\r\nDEBUG=1');
+    expect(redactSecrets('TOKEN=\nDATABASE_URL=postgres12345').text).toBe(
+      'TOKEN=\nDATABASE_URL=postgres12345',
+    );
+    expect(redactSecrets('PWD=\nDATABASE_URL=postgres12345').text).toBe(
+      'PWD=\nDATABASE_URL=postgres12345',
+    );
+    expect(redactSecrets('FOO_SECRET=\nexport DEBUG=1').text).toBe('FOO_SECRET=\nexport DEBUG=1');
+    expect(redactSecrets('FOO_SECRET=\n\nDEBUG=1').text).toBe('FOO_SECRET=\n\nDEBUG=1');
+    // Non-ASCII / vertical horizontal whitespace after `=` still redacts (review round 2 on #1585).
+    for (const input of [
+      'PASSWORD=\u00a0mysecret123',
+      'TOKEN=\u00a0mysecret1234',
+      'FOO_SECRET=\u00a0mysecret123',
+      'PASSWORD=\fmysecret123',
+      'PASSWORD=\vmysecret123',
+      'see password=\u00a0mysecret123',
+    ]) {
+      expect(redactSecrets(input).text).not.toContain('mysecret');
+    }
+    // Consecutive empty `FOO_SECRET=\nBAR_SECRET=` still preserves `DEBUG=1`;
+    // `BAR_SECRET=` stays tracked in #1586 to avoid leaking uppercase `=`-padded secrets.
+    expect(redactSecrets('FOO_SECRET=\nBAR_SECRET=\nDEBUG=1').text).toContain('\nDEBUG=1');
+    // Bearer tokens, indented continuations, and single-`=`-padded tokens after
+    // empty `=` remain redacted (review on #1585).
+    expect(redactSecrets('session_token=\nBearer abcdefghijklmnop').text).not.toContain(
+      'abcdefghijklmnop',
+    );
+    expect(redactSecrets('cookie=\n  (Bearer abcdefghijklmnop)').text).not.toContain(
+      'abcdefghijklmnop',
+    );
+    expect(redactSecrets('PASSWORD=\n  SGVsbG8gd29ybGQ=').text).not.toContain('SGVsbG8gd29ybGQ=');
+    expect(redactSecrets('client_secret=\n  dG9rZW4xMjM0NTY=').text).not.toContain(
+      'dG9rZW4xMjM0NTY=',
+    );
+    expect(redactSecrets('TOKEN=\n  dG9rZW4xMjM0NTY=').text).not.toContain('dG9rZW4xMjM0NTY=');
+    expect(redactSecrets('PWD=\n  dG9rZW4xMjM0NTY=').text).not.toContain('dG9rZW4xMjM0NTY=');
+    expect(redactSecrets('api_key=\nwP9m5N0ZuZ=').text).not.toContain('wP9m5N0ZuZ=');
+    expect(redactSecrets('secret=\n  dzRWUx4UGL=\nnext: line').text).not.toContain('dzRWUx4UGL=');
+    expect(redactSecrets('PASSWORD=\nsk_live_abc123=').text).not.toContain('sk_live_abc123=');
+    expect(redactSecrets('TOKEN=\napp_secret12345=').text).not.toContain('app_secret12345=');
+    expect(redactSecrets('api_key=\nSGVsbG_d29ybGQ=').text).not.toContain('SGVsbG_d29ybGQ=');
+    expect(redactSecrets('PASSWORD=\nSGVsbG_d29ybGQ=').text).not.toContain('SGVsbG_d29ybGQ=');
+    expect(redactSecrets('TOKEN=\nabc_def123456=').text).not.toContain('abc_def123456=');
+    expect(redactSecrets('api_key=\nfoo_bar123=').text).not.toContain('foo_bar123=');
+    expect(redactSecrets('secret=\nmy_token123=\nnext: line').text).not.toContain('my_token123=');
+    expect(redactSecrets('PASSWORD=\nFOO_BAR_BAZ_12345=').text).not.toContain(
+      'FOO_BAR_BAZ_12345=',
+    );
+    // Guard against O(N^2) backtracking on trailing whitespace after empty `=` (review on #1585).
+    for (const prefix of ['FOO_SECRET=', 'TOKEN=', 'PASSWORD=']) {
+      for (const ch of [' ', '\u00a0']) {
+        const startedAt = Date.now();
+        const input = `${prefix}${ch.repeat(40_000)}\nDEBUG=1`;
+        expect(redactSecrets(input).text).toBe(input);
+        expect(Date.now() - startedAt).toBeLessThan(1_000);
+      }
+    }
+  });
+
+  it('redacts hyphen-suffixed and quoted-key/mixed-quote key_value_secret assignments (#1590)', () => {
+    const sample = ['xK9m', 'P2qR', '7tW4', 'vZ8n', 'L3bC'].join('');
+    const cases: Array<[string, string]> = [
+      [`api-key-prod: ${sample}`, 'api-key-prod: [REDACTED]'],
+      [`password-backup: ${sample}`, 'password-backup: [REDACTED]'],
+      [`private_key-b64: ${sample}`, 'private_key-b64: [REDACTED]'],
+      [`token-value: ${sample}`, 'token-value: [REDACTED]'],
+      [`{'api_key': '${sample}'}`, "{'api_key': '[REDACTED]'}"],
+      [`{"password": '${sample}'}`, '{"password": \'[REDACTED]\'}'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(detectSecretsInText(input).map((f) => f.category)).toContain('key_value_secret');
+      expect(redactSecrets(input).text).toBe(expected);
+    }
+    expect(redactSecrets('password-policy: require-mixed-case-16chars').text).toBe(
+      'password-policy: require-mixed-case-16chars',
+    );
+    expect(redactSecrets('secret-name: database-credentials-prod').text).toBe(
+      'secret-name: database-credentials-prod',
+    );
+  });
+
+  it('redacts lowercase and mixed-case bearer tokens without scrubbing prose (#1591)', () => {
+    expect(redactSecrets('bearer xK9mP2qR7tW4vZ8nL3bC99').text).toBe('bearer [REDACTED]');
+    expect(redactSecrets('BeArEr xK9mP2qR7tW4vZ8nL3bC99').text).toBe('BeArEr [REDACTED]');
+    expect(redactSecrets('the bearer of good news').text).toBe('the bearer of good news');
+  });
+
+  it('redacts and detects password-only credential URLs with empty username (#1592)', () => {
+    const redisUri = 'redis://:s3cr3tP4ssw0rd@redis.internal:6379/0';
+    expect(detectSecretsInText(redisUri).map((f) => f.category)).toContain('credential_url');
+    expect(redactSecrets(redisUri).text).toBe('redis://[REDACTED]@redis.internal:6379/0');
+    const gitUri = 'https://:tok_abc123def456@github.com/org/repo.git';
+    expect(detectSecretsInText(gitUri).map((f) => f.category)).toContain('credential_url');
+    expect(redactSecrets(gitUri).text).toBe('https://[REDACTED]@github.com/org/repo.git');
+  });
+
+  it('redacts quoted Authorization headers and bare-CR truncated PEM blocks (#1606)', () => {
+    expect(redactSecrets('Authorization: Bearer "xK9mP2qR7tW4vZ8nL3bC"').text).toBe(
+      'Authorization: Bearer "[REDACTED]"',
+    );
+    expect(redactSecrets('Authorization: Basic "dXNlcjpwYXNzMTIz"').text).toBe(
+      'Authorization: Basic "[REDACTED]"',
+    );
+    expect(redactSecrets("Authorization: Token 'xK9mP2qR7tW4vZ8nL3bC'").text).toBe(
+      "Authorization: Token '[REDACTED]'",
+    );
+    expect(
+      redactSecrets('-----BEGIN RSA PRIVATE KEY-----\rMIIEpAIBAAKCAQEA1234567890').text, // pragma: allowlist secret gitleaks:allow
+    ).toBe('[REDACTED]');
+    expect(
+      redactSecrets('-----BEGIN RSA PRIVATE KEY-----\rProc-Type: 4,ENCRYPTED\rMIIEpAIBAAKCAQEA1234567890').text, // pragma: allowlist secret gitleaks:allow
+    ).toBe('[REDACTED]');
   });
 });

@@ -250,6 +250,15 @@ rm -rf "$TMP/updrepo" "$TMP/fetch.log"
 run_update && check "unsafe file name -> update.sh exits nonzero" false || check "unsafe file name -> update.sh exits nonzero" true
 check "unsafe file name -> nothing installed" "[[ ! -e \"$TMP/updrepo\" ]] && ! grep -q 'evil' \"$TMP/fetch.log\""
 
+# Issue #1614: glob chars in remote FILES must not expand against cwd before validation.
+GLOB_CWD="$TMP/glob-cwd"; mkdir -p "$GLOB_CWD"; : > "$GLOB_CWD/safe.txt"
+printf '%s\n' 'FILES="*"' > "$TMP/tag-update.sh"
+rm -rf "$TMP/updrepo" "$TMP/fetch.log"
+glob_out=$(cd "$GLOB_CWD" && env HOME="$TMP/home" KB_MENUBAR_ENV="$UPD_ENV" PATH="$TMP/bin:/usr/bin:/bin" "$HERE/update.sh" swiftbar/v1.0.0 2>&1)
+glob_rc=$?
+check "glob FILES='*' -> update.sh exits nonzero without expanding cwd" \
+  "[[ $glob_rc -ne 0 ]] && echo \"\$glob_out\" | grep -q 'refusing unsafe file name' && ! grep -q 'safe.txt' \"$TMP/fetch.log\""
+
 # No parseable FILES line at the tag -> fall back to this script's own list
 # (which includes the helper the stub refuses to serve -> fetch fails).
 printf '%s\n' '#!/usr/bin/env bash' 'echo no list here' > "$TMP/tag-update.sh"
@@ -576,6 +585,17 @@ check "space in repo -> backfill bash= quoted" "echo \"\$out\" | grep -qF 'bash=
 check "space in plist path -> Start param3 quoted" "echo \"\$out\" | grep '^Start' | grep -qF 'param3=\"$TMP/home sp/x.plist\" terminal'"
 check "space in HOME -> log param3 quoted" "echo \"\$out\" | grep '^Open error log' | grep -qF 'param3=\"$TMP/home sp/Library/Logs/knowledge-base-mcp.err.log\"'"
 
+# Label with spaces and plist with both quote chars must stay valid SwiftBar params.
+QENV="$TMP/qenv"
+cat > "$QENV" <<'EOF'
+KB_MCP_LABEL='ai.kb.my service'
+KB_MCP_PLIST='a'\''b"c.plist'
+EOF
+out=$(env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" KB_MENUBAR_ENV="$QENV" "$TMP/fakerepo/plugins/swiftbar/kb-mcp.10s.sh" 2>/dev/null)
+check "Restart quotes DOMAIN" "echo \"\$out\" | grep '^Restart' | grep -qF 'param3=\"gui/$(id -u)/ai.kb.my service\" terminal'"
+check "Stop quotes DOMAIN" "echo \"\$out\" | grep '^Stop' | grep -qF 'param2=\"gui/$(id -u)/ai.kb.my service\" terminal'"
+check "sbq escapes inner double quote when both quotes present" "echo \"\$out\" | grep '^Start' | grep -qF 'param3=\"a'\''b\\\"c.plist\" terminal'"
+
 echo "== update.sh: fetched file with bad syntax aborts =="
 cat > "$TMP/bin/curl" <<STUB
 #!/bin/sh
@@ -668,6 +688,49 @@ env -i HOME="$HOME2" PATH="$TMP/bin:$NODE_DIR:/usr/bin:/bin" \
   "$HERE/install.sh" >/dev/null 2>&1
 check "KB_MCP_PORT env override wins over plist" "grep -q '^KB_MCP_PORT=9876' \"$TMP/env3\""
 
+# Backslash in FAISS_INDEX_PATH must not acquire JSON-escape doubling.
+HOME_BS="$TMP/home_bs"; mkdir -p "$HOME_BS/Library/LaunchAgents"
+cat > "$HOME_BS/Library/LaunchAgents/ai.knowledge-base.mcp.plist" <<PLIST
+<?xml version="1.0"?>
+<plist version="1.0"><dict>
+  <key>EnvironmentVariables</key><dict>
+    <key>FAISS_INDEX_PATH</key><string>$TMP/faiss\\idx</string>
+  </dict>
+  <key>ProgramArguments</key><array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>$REPOA/build/index.js</string>
+  </array>
+</dict></plist>
+PLIST
+env -i HOME="$HOME_BS" PATH="$TMP/bin:$NODE_DIR:/usr/bin:/bin" \
+  KB_PLUGIN_DST="$TMP/dst_bs" KB_MENUBAR_ENV="$TMP/env_bs" KB_SWIFTBAR_APP="$FAKE_APP" \
+  "$HERE/install.sh" >/dev/null 2>&1
+check "backslash in FAISS_INDEX_PATH round-trips without JSON escape doubling" \
+  "source \"$TMP/env_bs\" && [[ \"\$KB_FAISS_INDEX_PATH\" == '$TMP/faiss\\idx' ]]"
+
+# Shell-injection guard for eval in install.sh: single quote + command substitution must stay literal.
+INJ_MARKER="$TMP/pwned"
+rm -f "$INJ_MARKER"
+INJ_PATH="$TMP/a'b\$(touch $INJ_MARKER)"
+HOME_INJ="$TMP/home_inj"; mkdir -p "$HOME_INJ/Library/LaunchAgents"
+cat > "$HOME_INJ/Library/LaunchAgents/ai.knowledge-base.mcp.plist" <<PLIST
+<?xml version="1.0"?>
+<plist version="1.0"><dict>
+  <key>EnvironmentVariables</key><dict>
+    <key>FAISS_INDEX_PATH</key><string>$INJ_PATH</string>
+  </dict>
+  <key>ProgramArguments</key><array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>$REPOA/build/index.js</string>
+  </array>
+</dict></plist>
+PLIST
+env -i HOME="$HOME_INJ" PATH="$TMP/bin:$NODE_DIR:/usr/bin:/bin" \
+  KB_PLUGIN_DST="$TMP/dst_inj" KB_MENUBAR_ENV="$TMP/env_inj" KB_SWIFTBAR_APP="$FAKE_APP" \
+  "$HERE/install.sh" >/dev/null 2>&1
+check "install.sh does not execute shell payload in FAISS_INDEX_PATH" \
+  "[[ ! -e \"$INJ_MARKER\" ]] && source \"$TMP/env_inj\" && [[ \"\$KB_FAISS_INDEX_PATH\" == \"\$INJ_PATH\" ]]"
+
 # No resolvable repo anywhere -> clear error, nonzero exit, nothing written.
 HOME3="$TMP/home3"; mkdir -p "$HOME3/Library/LaunchAgents"
 cat > "$HOME3/Library/LaunchAgents/ai.knowledge-base.mcp.plist" <<'PLIST'
@@ -728,7 +791,28 @@ check "--install-swiftbar without brew -> dies with hint" "[[ \$? -ne 0 ]] && ec
 
 echo "== uninstall.sh guards =="
 check "repo-path PLUGIN_DST refused" "! env KB_PLUGIN_DST=\"$DST/plugins/swiftbar\" KB_MENUBAR_ENV=\"$ENVF\" \"$HERE/uninstall.sh\" >/dev/null 2>&1"
+check "repo-path PLUGIN_DST with trailing slash refused" "! env KB_PLUGIN_DST=\"$DST/plugins/swiftbar/\" KB_MENUBAR_ENV=\"$ENVF\" \"$HERE/uninstall.sh\" >/dev/null 2>&1"
 check "workspace-path PLUGIN_DST refused" "! env KB_PLUGIN_DST=\"$TMP/workspace/x\" KB_MENUBAR_ENV=\"$ENVF\" \"$HERE/uninstall.sh\" >/dev/null 2>&1"
+# Issue #1600: dangerous PLUGIN_DST values must abort before any rm call.
+# Stub rm on PATH so a regression logs instead of touching real paths.
+RM_STUB_DIR="$TMP/rm-stub-bin"; RM_LOG="$TMP/rm-stub.log"
+mkdir -p "$RM_STUB_DIR"; : > "$RM_LOG"
+printf '#!/bin/sh\necho "RM_CALL: $*" >> "%s"\n' "$RM_LOG" > "$RM_STUB_DIR/rm"
+chmod +x "$RM_STUB_DIR/rm"
+for bad_dst in "" "/" "///" "." ".." "relative/plugins" "$TMP/foo/." "$TMP/foo/.." "$TMP/home" "$TMP/home/"; do
+  : > "$RM_LOG"
+  env HOME="$TMP/home" PATH="$RM_STUB_DIR:$PATH" KB_PLUGIN_DST="$bad_dst" KB_MENUBAR_ENV="$TMP/env-gone" \
+    "$HERE/uninstall.sh" >/dev/null 2>&1
+  rc=$?
+  check "unsafe PLUGIN_DST='$bad_dst' refused without calling rm" "[[ $rc -ne 0 && ! -s \"$RM_LOG\" ]]"
+done
+# Also guard unsafe values sourced from menubar.env.
+BAD_ENV="$TMP/bad-menubar.env"
+printf 'KB_PLUGIN_DST="/"\n' > "$BAD_ENV"
+: > "$RM_LOG"
+env HOME="$TMP/home" PATH="$RM_STUB_DIR:$PATH" KB_MENUBAR_ENV="$BAD_ENV" "$HERE/uninstall.sh" >/dev/null 2>&1
+rc=$?
+check "root KB_PLUGIN_DST from menubar.env refused without calling rm" "[[ $rc -ne 0 && ! -s \"$RM_LOG\" ]]"
 # Legacy layout: helpers/ dir + stale helper copies next to the plugin.
 mkdir -p "$DST/helpers"; printf '#!/bin/sh\n' > "$DST/kb-mcp-rebuild.sh"; printf '#!/bin/sh\n' > "$DST/kb-mcp-uninstall.sh"
 env KB_PLUGIN_DST="$DST" KB_MENUBAR_ENV="$TMP/env-gone" "$HERE/uninstall.sh" >/dev/null 2>&1 || true
@@ -738,6 +822,15 @@ check "legacy helpers/ + stale helper copies removed" \
 ln -s "$DST/dead-target" "$DST/kb-mcp.10s.sh"
 env KB_PLUGIN_DST="$DST" KB_MENUBAR_ENV="$TMP/env-gone" "$HERE/uninstall.sh" >/dev/null 2>&1 || true
 check "dangling plugin symlink removed" "[[ ! -L \"$DST/kb-mcp.10s.sh\" ]]"
+
+# Custom KB_PLUGIN_DST and KB_MCP_PLIST recorded in menubar.env must be honoured.
+DST_CUSTOM="$TMP/custom-plugins"; mkdir -p "$DST_CUSTOM"
+ln -sf "$HERE/kb-mcp.10s.sh" "$DST_CUSTOM/kb-mcp.10s.sh"
+ENV_CUSTOM="$TMP/env-custom"
+printf 'KB_PLUGIN_DST=%q\nKB_MCP_PLIST=%q\n' "$DST_CUSTOM" "/custom/path/custom.plist" > "$ENV_CUSTOM"
+out=$(env KB_MENUBAR_ENV="$ENV_CUSTOM" "$HERE/uninstall.sh" 2>&1)
+check "uninstall sources custom KB_PLUGIN_DST from menubar.env" "[[ ! -L \"$DST_CUSTOM/kb-mcp.10s.sh\" && ! -f \"$ENV_CUSTOM\" ]]"
+check "uninstall prints custom KB_MCP_PLIST from menubar.env" "echo \"\$out\" | grep -qF '/custom/path/custom.plist'"
 
 echo "== kb-mcp-uninstall.sh (stubbed osascript) =="
 cat > "$TMP/bin/osascript" <<'STUB'

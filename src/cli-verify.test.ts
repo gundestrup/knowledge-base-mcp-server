@@ -414,4 +414,92 @@ describe('kb verify --integrity', () => {
       await fsp.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  // Issue #1528 — unreadable index-type.txt must not abort version verification.
+  it('still verifies HNSW version using integrity.json when index-type.txt is unreadable (#1528)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-verify-index-type-eisdir-'));
+    try {
+      const fixture = await seedCleanFixture(tempDir);
+      const modelDir = path.dirname(fixture.versionDir);
+      await fsp.mkdir(path.join(modelDir, 'index-type.txt'));
+      await fsp.rename(
+        path.join(fixture.versionDir, 'faiss.index'),
+        path.join(fixture.versionDir, 'hnsw.index'),
+      );
+      const { verify, layout } = await freshModules({
+        KNOWLEDGE_BASES_ROOT_DIR: fixture.rootDir,
+        FAISS_INDEX_PATH: fixture.faissDir,
+        EMBEDDING_PROVIDER: 'huggingface',
+        HUGGINGFACE_MODEL_NAME: MODEL_NAME,
+        HUGGINGFACE_API_KEY: 'test-key',
+      });
+      await layout.writeIndexIntegrityManifest(fixture.versionDir, MODEL_ID, 'hnsw', { backend: 'hnsw' });
+
+      const report = await verify.verifyIntegrity();
+      const codes = report.findings.map((finding) => finding.code);
+
+      expect(codes).toContain('INDEX_TYPE_UNREADABLE');
+      expect(codes).not.toContain('MODEL_STORAGE_UNREADABLE');
+      expect(report.checked_versions).toHaveLength(1);
+      expect(report.checked_versions[0]?.faiss_sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(report.checked_versions[0]?.docstore_sha256).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats an absolute index symlink inside the model dir as active in retention drift (#1610)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-verify-abs-symlink-'));
+    try {
+      const fixture = await seedCleanFixture(tempDir);
+      const linkPath = path.join(fixture.modelDir, 'index');
+      await fsp.rm(linkPath);
+      await fsp.symlink(fixture.versionDir, linkPath, 'dir');
+
+      const { verify } = await freshModules({
+        KNOWLEDGE_BASES_ROOT_DIR: fixture.rootDir,
+        FAISS_INDEX_PATH: fixture.faissDir,
+        EMBEDDING_PROVIDER: 'huggingface',
+        HUGGINGFACE_MODEL_NAME: MODEL_NAME,
+        HUGGINGFACE_API_KEY: 'test-key',
+        KB_INDEX_VERSION_RETENTION: '0',
+      });
+
+      const report = await verify.verifyIntegrity();
+      expect(report.findings.map((f) => f.code)).not.toContain('ORPHAN_INDEX_VERSION');
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('records SOURCE_FILE_UNREADABLE instead of throwing when a source file cannot be read (#1612)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-verify-eacces-'));
+    try {
+      const fixture = await seedCleanFixture(tempDir);
+      const { verify } = await freshModules({
+        KNOWLEDGE_BASES_ROOT_DIR: fixture.rootDir,
+        FAISS_INDEX_PATH: fixture.faissDir,
+        EMBEDDING_PROVIDER: 'huggingface',
+        HUGGINGFACE_MODEL_NAME: MODEL_NAME,
+        HUGGINGFACE_API_KEY: 'test-key',
+      });
+      const fileUtils = await import('./file-utils.js');
+      const spy = jest.spyOn(fileUtils, 'calculateSHA256').mockImplementation(async (targetPath: string) => {
+        if (targetPath === fixture.sourcePath) {
+          throw Object.assign(new Error(`EACCES: permission denied, open '${targetPath}'`), { code: 'EACCES' });
+        }
+        return sha256(await fsp.readFile(targetPath, 'utf-8'));
+      });
+      try {
+        const report = await verify.verifyIntegrity();
+        const unreadable = report.findings.filter((f) => f.code === 'SOURCE_FILE_UNREADABLE');
+        expect(unreadable.length).toBeGreaterThanOrEqual(2);
+        expect(unreadable.every((f) => f.path === fixture.sourcePath && f.severity === 'corruption')).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

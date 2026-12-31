@@ -46,6 +46,7 @@ export interface PendingCommitRecoveryCallbacks {
   // Must invoke manager wrappers (withSidecarLock + loadedPersistedGeneration/cache resets), NOT raw helpers.
   purgePersistedIndexStore: (reason: PersistedStorePurgeReason) => Promise<void>;
   purgeStaleSidecars: (reason: SidecarPurgeReason) => Promise<void>;
+  invalidateMetadataSidecar: () => Promise<void>;
 }
 
 /**
@@ -100,6 +101,10 @@ export async function recoverPendingSidecarCommit(
   );
   await writeSidecarHashes(pending.pending_hash_writes);
   await writeChunkManifests(pending.pending_chunk_manifest_writes);
+  // Issue #1496 — the recovered index may have replaced vectors without
+  // changing ntotal, so drop any surviving metadata-sidecar.jsonl rather than
+  // letting equal-totalChunks fast-path short-circuit scoped queries to [].
+  await callbacks.invalidateMetadataSidecar();
   await clearPendingSidecarCommitManifest(modelDir);
 }
 
@@ -412,9 +417,17 @@ export async function finalizeFreshnessAndBackfill(
     const manifestStartedAtMs = Date.now();
     const activeIndexFilePath = await callbacks.resolveActiveIndexFilePath();
     if (!input.hasIndex && input.shouldPurgePersistedIndexIfEmpty) {
-      await callbacks.purgePersistedIndexStore(
-        input.forceReindex ? 'force_reindex' : input.rebuildReason,
-      );
+      // Deletion-emptied indexes depend only on absent files (purgeDeletedSourceVectors
+      // already excludes failed KBs), so an unrelated file failure must not leave deleted
+      // vectors on disk. Only rebuild-emptied stores require a clean scan before purging.
+      const canPurge =
+        (!input.forceReindex && input.rebuildReason === 'deleted_sources') ||
+        (input.failureCount === 0 && input.deferredNonQuiescentCount === 0);
+      if (canPurge) {
+        await callbacks.purgePersistedIndexStore(
+          input.forceReindex ? 'force_reindex' : input.rebuildReason,
+        );
+      }
     } else if (activeIndexFilePath !== null && !input.skipFreshnessManifestWrite) {
       // Issue #1345 — write the freshness record even when the run had
       // file-level failures: skipping it makes the next refresh misread

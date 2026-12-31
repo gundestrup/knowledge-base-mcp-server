@@ -807,6 +807,55 @@ describe('issue #1520 config drifts and edge cases', () => {
     expect(result.env).toEqual({ KB_QUERY_CACHE: 'off' });
   });
 
+  it('omits raw secret lines and delimiter-bearing keys from malformed dotenv errors (#1565)', async () => {
+    const { parseDotEnvText } = await import('./dotenv.js');
+    const result = parseDotEnvText([
+      'OPENAI_API_KEY: sk-proj-SUPERSECRET1234567890abcdef', // pragma: allowlist secret gitleaks:allow
+      'OPENAI-API-KEY=sk-proj-OTHERSECRET1234567890abcdef', // pragma: allowlist secret gitleaks:allow
+      'OPENAI_API_KEY: sk-proj-DELIMSECRET=ignored', // pragma: allowlist secret gitleaks:allow
+      'sk-proj-KEYPREFIXSECRET1234567890=ignored', // pragma: allowlist secret gitleaks:allow
+    ].join('\n'), '/tmp/r.env');
+    expect(result.errors).toEqual([
+      {
+        name: 'line 1',
+        status: 'error',
+        kind: 'unknown',
+        source: '/tmp/r.env',
+        value: null,
+        message: 'expected KEY=VALUE dotenv assignment',
+      },
+      {
+        name: 'line 2',
+        status: 'error',
+        kind: 'unknown',
+        source: '/tmp/r.env',
+        value: null,
+        message: 'invalid dotenv key "OPENAI-API-KEY"',
+      },
+      {
+        name: 'line 3',
+        status: 'error',
+        kind: 'unknown',
+        source: '/tmp/r.env',
+        value: null,
+        message: 'invalid dotenv key',
+      },
+      {
+        name: 'line 4',
+        status: 'error',
+        kind: 'unknown',
+        source: '/tmp/r.env',
+        value: null,
+        message: 'invalid dotenv key',
+      },
+    ]);
+    const serialized = JSON.stringify(result.errors);
+    expect(serialized).not.toContain('SUPERSECRET');
+    expect(serialized).not.toContain('OTHERSECRET');
+    expect(serialized).not.toContain('DELIMSECRET');
+    expect(serialized).not.toContain('KEYPREFIXSECRET');
+  });
+
   it('returns null instead of throwing ENOTDIR when XDG_CONFIG_HOME/kb is a regular file', async () => {
     const fsp = await import('node:fs/promises');
     const os = await import('node:os');
@@ -847,6 +896,74 @@ describe('issue #1520 config drifts and edge cases', () => {
       else process.env.KNOWLEDGE_BASES_ROOT_DIR = prevRoot;
       if (prevFaiss === undefined) delete process.env.FAISS_INDEX_PATH;
       else process.env.FAISS_INDEX_PATH = prevFaiss;
+    }
+  });
+
+  it('handles multiline quoted dotenv values and rejects unterminated, trailing, and prototype keys (#1609)', () => {
+    const multiline = parseDotEnvText('FOO="line1\nBAR=injected\nline3"\nNEXT=ok\n');
+    expect(multiline.errors).toEqual([]);
+    expect(multiline.env.FOO).toBe('line1\nBAR=injected\nline3');
+    expect(multiline.env.BAR).toBeUndefined();
+    expect(multiline.env.NEXT).toBe('ok');
+    expect(Object.getPrototypeOf(multiline.env)).toBeNull();
+
+    const unterminated = parseDotEnvText('SECRET="no-end\n');
+    expect(unterminated.errors).toHaveLength(1);
+    expect(unterminated.errors[0].message).toContain('unterminated');
+    expect(unterminated.env.SECRET).toBeUndefined();
+
+    const trailing = parseDotEnvText('KEY="ok"garbage\n');
+    expect(trailing.errors).toHaveLength(1);
+    expect(trailing.errors[0].message).toContain('trailing');
+    expect(trailing.env.KEY).toBeUndefined();
+
+    const proto = parseDotEnvText('__proto__=evil\nconstructor=evil\nprototype=evil\n');
+    expect(proto.errors).toHaveLength(3);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // Trailing whitespace on the line must not shift rawEqOffset past `=` or into the value.
+    const trailingWs = parseDotEnvText([
+      'A="hello   ',
+      'world"',
+      'F="a"       ',
+      '   IND="1  ',
+      '2"',
+      'KEY="a=b"    ',
+      '  export  EXP="x=y"   ',
+    ].join('\n'));
+    expect(trailingWs.errors).toEqual([]);
+    expect(trailingWs.env.A).toBe('hello   \nworld');
+    expect(trailingWs.env.F).toBe('a');
+    expect(trailingWs.env.IND).toBe('1  \n2');
+    expect(trailingWs.env.KEY).toBe('a=b');
+    expect(trailingWs.env.EXP).toBe('x=y');
+  });
+
+  it('rejects overflowing cache disk MB values in schema and runtime parsers (#1609)', async () => {
+    const {
+      resolveAskCacheDiskMaxBytes,
+      resolveQueryCacheDiskMaxBytes,
+    } = await import('./cache.js');
+    for (const name of ['KB_QUERY_CACHE_DISK_MAX_MB', 'KB_ASK_CACHE_DISK_MAX_MB'] as const) {
+      const finding = validateConfigEnv({ [name]: '1e308' }).findings.find((f) => f.name === name);
+      expect(finding?.status).toBe('error');
+    }
+    expect(resolveQueryCacheDiskMaxBytes('1e308')).toBe(64 * 1024 * 1024);
+    expect(resolveAskCacheDiskMaxBytes('1e308')).toBe(64 * 1024 * 1024);
+    expect(Number.isSafeInteger(resolveQueryCacheDiskMaxBytes('1e308'))).toBe(true);
+    expect(Number.isSafeInteger(resolveAskCacheDiskMaxBytes('1e308'))).toBe(true);
+  });
+
+  it('normalizes mixed-case enum values for KB_LLM_PROVIDER, KB_LARGE_FILE_POLICY, KB_EDITOR_URI, and KB_LOG_FORMAT (#1609)', () => {
+    const report = validateConfigEnv({
+      KB_LLM_PROVIDER: 'OpenRouter',
+      KB_LARGE_FILE_POLICY: 'TRUNCATE',
+      KB_EDITOR_URI: 'VSCode',
+      KB_LOG_FORMAT: 'Canonical',
+    });
+    for (const name of ['KB_LLM_PROVIDER', 'KB_LARGE_FILE_POLICY', 'KB_EDITOR_URI', 'KB_LOG_FORMAT']) {
+      const finding = report.findings.find((f) => f.name === name);
+      expect(finding?.status).toBe('ok');
     }
   });
 });

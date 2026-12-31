@@ -729,6 +729,92 @@ describe('evaluateRetrievalCase', () => {
     );
   });
 
+  it('caps alphaNdcgAtK at 1.0 when one document matches overlapping judgments', () => {
+    const result = evaluateRetrievalCase(
+      fixtureCase({
+        k: 4,
+        relevanceJudgments: [
+          { source: 'runbooks/deploy.md', relevance: 3, groups: ['g1'] },
+          { source: 'runbooks/deploy.md', relevance: 2, groups: ['g2'] },
+        ],
+      }),
+      [doc('runbooks/deploy.md')],
+      FRESH,
+    );
+
+    expect(result.diversityMetrics.intent?.alphaNdcgAtK).toBeLessThanOrEqual(1);
+    expect(result.diversityMetrics.intent?.alphaNdcgAtK).toBeCloseTo(
+      1 / (1 + 1 / Math.log2(3)),
+      6,
+    );
+  });
+
+  it('counts distinct overlapping judgments across retrieved documents in recallAtK and precisionAtK (#1570)', () => {
+    const result = evaluateRetrievalCase(
+      fixtureCase({
+        k: 2,
+        relevanceJudgments: [
+          { source: 'docs/**', relevance: 3 },
+          { source: 'docs/a.md', relevance: 1 },
+        ],
+      }),
+      [doc('docs/b.md'), doc('docs/a.md')],
+      FRESH,
+    );
+    expect(result.rankedMetrics).toMatchObject({
+      k: 2,
+      judgedRelevantCount: 2,
+      retrievedRelevantCount: 2,
+      ndcgAt10: 1,
+      recallAtK: 1,
+      precisionAtK: 1,
+      map: 1,
+      mapAtK: 1,
+    });
+  });
+
+  it('computes exact idealAlphaDcg when greedy ranking is suboptimal (#1527)', () => {
+    const judgments = [
+      { source: 'j1.md', relevance: 1, groups: ['a', 'b'] },
+      { source: 'j2.md', relevance: 1, groups: ['a', 'c'] },
+      { source: 'j3.md', relevance: 1, groups: ['b', 'd'] },
+    ];
+    // Greedy picks j1 then j2/j3 (2 + 1.5/log2(3)); exact optimal is [j2, j3] (2 + 2/log2(3)).
+    const optimal = evaluateRetrievalCase(
+      fixtureCase({ k: 2, relevanceJudgments: judgments }),
+      [doc('j2.md'), doc('j3.md')],
+      FRESH,
+    );
+    const greedy = evaluateRetrievalCase(
+      fixtureCase({ k: 2, relevanceJudgments: judgments }),
+      [doc('j1.md'), doc('j2.md')],
+      FRESH,
+    );
+    const expectedIdeal = 2 + 2 / Math.log2(3);
+    const expectedGreedy = 2 + 1.5 / Math.log2(3);
+
+    expect(optimal.diversityMetrics.intent?.alphaNdcgAtK).toBeCloseTo(1, 6);
+    expect(greedy.diversityMetrics.intent?.alphaNdcgAtK).toBeLessThan(1);
+    expect(greedy.diversityMetrics.intent?.alphaNdcgAtK).toBeCloseTo(
+      expectedGreedy / expectedIdeal,
+      6,
+    );
+  });
+
+  it('matches expectedMetadata objects regardless of key order', () => {
+    const result = evaluateRetrievalCase(
+      fixtureCase({
+        k: 2,
+        expectedMetadata: [{ path: 'frontmatter.nested', equals: { b: 2, a: 1 } }],
+      }),
+      [doc('runbooks/deploy.md', 0.9, { frontmatter: { nested: { a: 1, b: 2 } } })],
+      FRESH,
+    );
+
+    expect(result.passed).toBe(true);
+    expect(result.failures).toEqual([]);
+  });
+
   it('penalizes a relevant source that is retrieved at a low rank', () => {
     const result = evaluateRetrievalCase(
       fixtureCase({
@@ -940,5 +1026,91 @@ describe('summarizeRetrievalEval', () => {
         },
       }],
     });
+  });
+
+  it('computes finite nDCG@10 without overflow when relevance >= 1024 (#1605)', () => {
+    const result = evaluateRetrievalCase(
+      fixtureCase({
+        query: 'huge relevance',
+        k: 2,
+        relevanceJudgments: [
+          { source: '/kb/high.md', relevance: 1024 },
+          { source: '/kb/low.md', relevance: 1023 },
+        ],
+      }),
+      [doc('/kb/high.md', 0.1), doc('/kb/low.md', 0.2)],
+      FRESH,
+    );
+    expect(result.rankedMetrics?.ndcgAt10).toBeCloseTo(1, 6);
+    expect(Number.isFinite(result.rankedMetrics?.ndcgAt10)).toBe(true);
+
+    const swapped = evaluateRetrievalCase(
+      fixtureCase({
+        query: 'huge relevance swapped',
+        k: 2,
+        relevanceJudgments: [
+          { source: '/kb/high.md', relevance: 1024 },
+          { source: '/kb/low.md', relevance: 1023 },
+        ],
+      }),
+      [doc('/kb/low.md', 0.1), doc('/kb/high.md', 0.2)],
+      FRESH,
+    );
+    const expectedDcg = 0.5 / Math.log2(2) + 1 / Math.log2(3);
+    const expectedIdeal = 1 / Math.log2(2) + 0.5 / Math.log2(3);
+    expect(swapped.rankedMetrics?.ndcgAt10).toBeCloseTo(expectedDcg / expectedIdeal, 6);
+  });
+
+  it('refreshes lexical index when persisted entries lack requested retrieval_views without mutating process.env (#1605)', async () => {
+    const previousEnv = process.env.KB_RETRIEVAL_VIEWS;
+    delete process.env.KB_RETRIEVAL_VIEWS;
+    const lexicalIndex = {
+      numFiles: jest.fn(() => 1),
+      hasRetrievalViews: jest.fn(() => false),
+      indexedRetrievalViews: jest.fn(() => ['metadata']),
+      refresh: jest.fn(async () => ({
+        added: 0,
+        updated: 1,
+        removed: 0,
+        failed: 0,
+        totalFiles: 1,
+        totalChunks: 2,
+      })),
+      save: jest.fn(async () => undefined),
+      query: jest.fn(async () => [
+        { pageContent: 'section view hit', metadata: { source: '/kb/v.md' }, score: 1 },
+      ]),
+    } as unknown as LexicalIndex;
+    const listLexicalKbs = jest.spyOn(hybridRetrieval, 'listLexicalKbs').mockResolvedValue([
+      { kbName: 'eval-views-1605', kbPath: '/kb/eval-views-1605' },
+    ]);
+    const load = jest.spyOn(LexicalIndex, 'load').mockResolvedValue(lexicalIndex);
+
+    try {
+      const evalCase = {
+        ...fixtureCase({ query: 'section query' }),
+        retrieval_views: ['section'],
+      };
+      const outcome = await retrieveForRetrievalEvalCase(
+        evalCase,
+        {
+          defaultK: 5,
+          defaultThreshold: 2,
+          manager: { similaritySearch: jest.fn(async () => []) },
+        },
+        'lexical',
+      );
+      expect(outcome.results).toHaveLength(1);
+      expect(lexicalIndex.refresh).toHaveBeenCalledWith({
+        retrievalViews: ['metadata', 'section'],
+      });
+      expect(lexicalIndex.save).toHaveBeenCalledTimes(1);
+      expect(process.env.KB_RETRIEVAL_VIEWS).toBeUndefined();
+    } finally {
+      if (previousEnv === undefined) delete process.env.KB_RETRIEVAL_VIEWS;
+      else process.env.KB_RETRIEVAL_VIEWS = previousEnv;
+      load.mockRestore();
+      listLexicalKbs.mockRestore();
+    }
   });
 });

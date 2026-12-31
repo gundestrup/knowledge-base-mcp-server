@@ -552,6 +552,53 @@ describe('daemon client', () => {
       jest.useRealTimers();
     }
   });
+
+  it('wraps non-JSON HTTP 200 responses as DaemonProtocolError (#1516)', async () => {
+    const badJsonFetch = jest.fn(async () => new Response('not json {{{', {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })) as unknown as jest.MockedFunction<typeof fetch>;
+
+    await expect(runDaemonCommand('list', [], { fetchImpl: badJsonFetch }))
+      .rejects.toBeInstanceOf(DaemonProtocolError);
+    await expect(fetchDaemonHealth({ fetchImpl: badJsonFetch }))
+      .rejects.toBeInstanceOf(DaemonProtocolError);
+  });
+
+  it('preserves KB_DAEMON_URL path prefix for /v1/run and /health (#1571)', async () => {
+    const seen: string[] = [];
+    const fetchImpl = jest.fn(async (url: URL | RequestInfo) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.endsWith('/v1/run')) {
+        return jsonResponse({ exitCode: 0, stdout: 'ok\n', stderr: '' });
+      }
+      return jsonResponse({ status: 'ok' });
+    });
+
+    await runDaemonCommand('list', [], {
+      env: { KB_DAEMON_URL: 'http://127.0.0.1:17799/kb-daemon' },
+      fetchImpl,
+    });
+    await fetchDaemonHealth({
+      env: { KB_DAEMON_URL: 'http://127.0.0.1:17799/kb-daemon/' },
+      fetchImpl,
+    });
+
+    expect(seen).toEqual([
+      'http://127.0.0.1:17799/kb-daemon/v1/run',
+      'http://127.0.0.1:17799/kb-daemon/health',
+    ]);
+  });
+
+  it('rejects unix:// and non-http(s) KB_DAEMON_URL with DaemonProtocolError (#1607)', () => {
+    expect(() => daemonEndpointFromEnv({ KB_DAEMON_URL: 'unix:///tmp/x.sock' }))
+      .toThrow(DaemonProtocolError);
+    expect(() => daemonEndpointFromEnv({ KB_DAEMON_URL: 'unix:///tmp/x.sock' }))
+      .toThrow(/KB_DAEMON_SOCKET/);
+    expect(() => daemonEndpointFromEnv({ KB_DAEMON_URL: 'ftp://127.0.0.1:17799' }))
+      .toThrow(DaemonProtocolError);
+  });
 });
 
 function jsonResponse(payload: unknown, init: { status?: number } = {}): Response {

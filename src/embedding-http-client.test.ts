@@ -530,6 +530,15 @@ describe('status classification and validation', () => {
     await expect(oai(a.fetchImpl).embedDocuments(['x', 'y'])).rejects.toBeInstanceOf(KBError);
   });
 
+  it.each(['1e309', '-1e309'])('rejects non-finite vector element %s from raw JSON (both protocols, #1517)', async (literal) => {
+    const o = makeFetch([new Response(`{"embeddings":[[${literal},1]]}`, { status: 200, headers: { 'Content-Type': 'application/json' } })]);
+    const a = makeFetch([new Response(`{"data":[{"index":0,"embedding":[${literal},1]}]}`, { status: 200, headers: { 'Content-Type': 'application/json' } })]);
+    await expect(oll(o.fetchImpl).embedDocuments(['x'])).rejects.toMatchObject({ code: 'INTERNAL' });
+    await expect(oai(a.fetchImpl).embedDocuments(['x'])).rejects.toMatchObject({ code: 'INTERNAL' });
+    expect(o.calls).toHaveLength(1);
+    expect(a.calls).toHaveLength(1);
+  });
+
   it('sends extraHeaders (OpenAI-Organization / OpenAI-Project) alongside the bearer token', async () => {
     const { fetchImpl, calls } = makeFetch([jsonResponse({ data: [{ index: 0, embedding: [1] }] })]);
     await oai(fetchImpl, {
@@ -562,5 +571,55 @@ describe('status classification and validation', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('falls back to safe defaults when batchSize or maxRetries is NaN (#1608)', async () => {
+    const { fetchImpl, calls } = makeFetch([
+      new Response(JSON.stringify({ embeddings: [[1, 0], [0, 1]] }), { status: 200 }),
+      textResponse('down', 503),
+    ]);
+    const client = new OllamaFetchEmbeddings({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'm',
+      batchSize: Number.NaN,
+      maxRetries: Number.NaN,
+      fetchImpl,
+    });
+    const vectors = await client.embedDocuments(['a', 'b']);
+    expect(vectors).toEqual([[1, 0], [0, 1]]);
+    expect(calls[0]?.body.input).toEqual(['a', 'b']);
+
+    jest.useFakeTimers();
+    try {
+      const retryMock = makeFetch([textResponse('down', 503)]);
+      const retryClient = new OllamaFetchEmbeddings({
+        baseUrl: 'http://127.0.0.1:11434',
+        model: 'm',
+        maxRetries: Number.NaN,
+        fetchImpl: retryMock.fetchImpl,
+      });
+      const pending = retryClient.embedDocuments(['a']).catch((e: unknown) => e);
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(((await pending) as KBError).code).toBe('PROVIDER_UNAVAILABLE');
+      expect(retryMock.calls).toHaveLength(6);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('omits "after exhausting retries" on non-retried Ollama 400 containing socket-error text (#1608)', async () => {
+    const { fetchImpl, calls } = makeFetch([
+      new Response(JSON.stringify({ error: 'unexpected EOF from proxy' }), { status: 400 }),
+    ]);
+    const client = new OllamaFetchEmbeddings({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'm',
+      fetchImpl,
+    });
+    await expect(client.embedDocuments(['a'])).rejects.toMatchObject({
+      code: 'PROVIDER_UNAVAILABLE',
+      message: expect.not.stringContaining('after exhausting retries'),
+    });
+    expect(calls).toHaveLength(1);
   });
 });

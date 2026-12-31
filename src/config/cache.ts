@@ -1,3 +1,8 @@
+import {
+  EXTENDED_BOOL_FALSY,
+  EXTENDED_BOOL_TRUTHY,
+  parseBooleanAllowlist,
+} from './boolean.js';
 import { initializeProjectConfig } from './project-config.js';
 
 initializeProjectConfig();
@@ -7,8 +12,13 @@ initializeProjectConfig();
 // ---------------------------------------------------------------------------
 
 export function isQueryCacheEnabled(raw: string | undefined = process.env.KB_QUERY_CACHE): boolean {
-  const value = (raw ?? '').trim().toLowerCase();
-  return value !== 'off' && value !== 'false' && value !== '0' && value !== 'no' && value !== 'disabled';
+  return parseBooleanAllowlist(raw, {
+    truthy: EXTENDED_BOOL_TRUTHY,
+    falsy: EXTENDED_BOOL_FALSY,
+    defaultValue: true,
+    // Fail closed on unrecognized non-empty strings (e.g. typos like 'maybe'/'disabeld').
+    unknownValue: false,
+  });
 }
 
 export function resolveQueryCacheLruMax(raw: string | undefined = process.env.KB_QUERY_CACHE_LRU_MAX): number {
@@ -17,13 +27,18 @@ export function resolveQueryCacheLruMax(raw: string | undefined = process.env.KB
   return Math.floor(parsed);
 }
 
+const BYTES_PER_MIB = 1024 * 1024;
+const DEFAULT_CACHE_DISK_MAX_BYTES = 64 * BYTES_PER_MIB;
+// Cap MiB settings so multiplying by 1024*1024 stays within Number.MAX_SAFE_INTEGER (#1609).
+export const MAX_CACHE_DISK_MAX_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MIB);
+
 export function resolveQueryCacheDiskMaxBytes(
   raw: string | undefined = process.env.KB_QUERY_CACHE_DISK_MAX_MB,
 ): number {
   const parsed = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 64 * 1024 * 1024;
-  const bytes = Math.floor(parsed * 1024 * 1024);
-  return bytes < 1 ? 64 * 1024 * 1024 : bytes;
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_CACHE_DISK_MAX_BYTES;
+  const bytes = Math.floor(parsed * BYTES_PER_MIB);
+  return !Number.isSafeInteger(bytes) || bytes < 1 ? DEFAULT_CACHE_DISK_MAX_BYTES : bytes;
 }
 
 // Opt-in (default OFF): single-flight coalescing merges concurrent identical
@@ -33,8 +48,11 @@ export function resolveQueryCacheDiskMaxBytes(
 export function isQueryCacheSingleFlightEnabled(
   raw: string | undefined = process.env.KB_QUERY_CACHE_SINGLE_FLIGHT,
 ): boolean {
-  const value = (raw ?? '').trim().toLowerCase();
-  return value === 'on' || value === 'true' || value === '1' || value === 'yes' || value === 'enabled';
+  return parseBooleanAllowlist(raw, {
+    truthy: EXTENDED_BOOL_TRUTHY,
+    falsy: EXTENDED_BOOL_FALSY,
+    defaultValue: false,
+  });
 }
 
 export const KB_QUERY_CACHE_ENABLED = isQueryCacheEnabled();
@@ -48,17 +66,20 @@ export const KB_QUERY_CACHE_SINGLE_FLIGHT = isQueryCacheSingleFlightEnabled();
 // ---------------------------------------------------------------------------
 
 export function isAskCacheEnabled(raw: string | undefined = process.env.KB_ASK_CACHE): boolean {
-  const value = (raw ?? '').trim().toLowerCase();
-  return value === 'on' || value === 'true' || value === '1' || value === 'yes' || value === 'enabled';
+  return parseBooleanAllowlist(raw, {
+    truthy: EXTENDED_BOOL_TRUTHY,
+    falsy: EXTENDED_BOOL_FALSY,
+    defaultValue: false,
+  });
 }
 
 export function resolveAskCacheDiskMaxBytes(
   raw: string | undefined = process.env.KB_ASK_CACHE_DISK_MAX_MB,
 ): number {
   const parsed = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 64 * 1024 * 1024;
-  const bytes = Math.floor(parsed * 1024 * 1024);
-  return bytes < 1 ? 64 * 1024 * 1024 : bytes;
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_CACHE_DISK_MAX_BYTES;
+  const bytes = Math.floor(parsed * BYTES_PER_MIB);
+  return !Number.isSafeInteger(bytes) || bytes < 1 ? DEFAULT_CACHE_DISK_MAX_BYTES : bytes;
 }
 
 export const KB_ASK_CACHE_ENABLED = isAskCacheEnabled();

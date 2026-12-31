@@ -36,13 +36,15 @@ function parseIPv4(value: string): [number, number, number, number] | null {
 }
 
 function isBlockedIPv4(octets: [number, number, number, number]): boolean {
-  const [a, b] = octets;
+  const [a, b, c] = octets;
   if (a === 0) return true; // 0.0.0.0/8 — "this host"
   if (a === 10) return true; // 10.0.0.0/8 — private
   if (a === 127) return true; // 127.0.0.0/8 — loopback
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 — link-local + cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 — private
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 — IETF protocol assignments (RFC 6890)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 — private
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 — benchmarking (RFC 2544)
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 — CGNAT
   if (a >= 224) return true; // 224.0.0.0/3 — multicast + reserved
   return false;
@@ -104,7 +106,16 @@ function isBlockedIPv6(raw: string): boolean {
   if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && zeros(4, 12)) {
     return isBlockedIPv4(v4At(12)); // 64:ff9b::/96 NAT64
   }
+  if (
+    b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b &&
+    b[4] === 0x00 && b[5] === 0x01
+  ) {
+    return true; // 64:ff9b:1::/48 local-use NAT64 (RFC 8215)
+  }
   if (b[0] === 0x20 && b[1] === 0x02) return isBlockedIPv4(v4At(2)); // 2002::/16 6to4
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) {
+    return true; // 2001::/32 Teredo (RFC 4380)
+  }
   const head = (b[0] << 8) | b[1];
   if (head >= 0xfe80 && head <= 0xfebf) return true; // fe80::/10 — link-local
   if (head >= 0xfc00 && head <= 0xfdff) return true; // fc00::/7 — unique-local
@@ -173,12 +184,33 @@ export async function assertHostAllowed(
  * Parses `raw` and rejects anything that is not a concrete http(s) URL with
  * a host. Used both on the user-supplied URL and on every redirect target.
  */
+/** Strips userinfo credentials before interpolating a URL into error text (#1606). */
+function redactUrlCredentials(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username !== '' || parsed.password !== '') {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    // Strip userinfo from unparseable URL strings so malformed inputs never leak credentials.
+    return rawUrl.replace(/(\b[a-z][a-z0-9+.-]{0,30}:\/\/)[^/\s?#]+@/gi, '$1');
+  }
+}
+
+function redactUrlInMessage(message: string, rawUrl: string): string {
+  const safeUrl = redactUrlCredentials(rawUrl);
+  return safeUrl === rawUrl ? message : message.split(rawUrl).join(safeUrl);
+}
+
 export function assertHttpUrl(raw: string): URL {
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    throw new UrlSnapshotError(`not a valid URL: ${JSON.stringify(raw)}`);
+    throw new UrlSnapshotError(`not a valid URL: ${JSON.stringify(redactUrlCredentials(raw))}`);
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new UrlSnapshotError(
@@ -187,7 +219,7 @@ export function assertHttpUrl(raw: string): URL {
     );
   }
   if (url.hostname === '') {
-    throw new UrlSnapshotError(`URL has no host: ${JSON.stringify(raw)}`);
+    throw new UrlSnapshotError(`URL has no host: ${JSON.stringify(redactUrlCredentials(raw))}`);
   }
   return url;
 }
@@ -225,7 +257,7 @@ export async function followRedirectChain(
       const location = res.headers['location'];
       if (location === undefined || location.trim() === '') {
         throw new UrlSnapshotError(
-          `redirect (HTTP ${res.status}) from ${current} has no Location header`,
+          `redirect (HTTP ${res.status}) from ${redactUrlCredentials(current)} has no Location header`,
         );
       }
       let next: string;
@@ -233,19 +265,19 @@ export async function followRedirectChain(
         next = new URL(location, current).toString();
       } catch {
         throw new UrlSnapshotError(
-          `redirect from ${current} points at an invalid Location: ${JSON.stringify(location)}`,
+          `redirect from ${redactUrlCredentials(current)} points at an invalid Location: ${JSON.stringify(redactUrlCredentials(location))}`,
         );
       }
       current = assertHttpUrl(next).toString();
       continue;
     }
     if (res.status < 200 || res.status >= 300) {
-      throw new UrlSnapshotError(`fetch failed: HTTP ${res.status} from ${current}`);
+      throw new UrlSnapshotError(`fetch failed: HTTP ${res.status} from ${redactUrlCredentials(current)}`);
     }
     return res;
   }
   throw new UrlSnapshotError(
-    `too many redirects (limit ${maxRedirects}) starting from ${startUrl}`,
+    `too many redirects (limit ${maxRedirects}) starting from ${redactUrlCredentials(startUrl)}`,
   );
 }
 
@@ -554,22 +586,23 @@ export async function fetchUrlSnapshot(
       if (cause instanceof UrlSnapshotError) throw cause;
       const code = (err as NodeJS.ErrnoException).code;
       const message = (err as Error).message ?? String(err);
+      const safeUrl = redactUrlCredentials(url);
       if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || /timeout/i.test(message)) {
-        throw new UrlSnapshotError(`request to ${url} timed out after ${opts.timeoutMs}ms`);
+        throw new UrlSnapshotError(`request to ${safeUrl} timed out after ${opts.timeoutMs}ms`);
       }
       if (/maxContentLength|maxBodyLength/i.test(message)) {
         throw new UrlSnapshotError(
-          `response from ${url} exceeds the --max-bytes limit (${opts.maxBytes} bytes)`,
+          `response from ${safeUrl} exceeds the --max-bytes limit (${opts.maxBytes} bytes)`,
         );
       }
-      throw new UrlSnapshotError(`failed to fetch ${url}: ${message}`);
+      throw new UrlSnapshotError(`failed to fetch ${safeUrl}: ${redactUrlInMessage(message, url)}`);
     }
   };
 
   const result = await followRedirectChain(startUrl, fetchOnce, opts.maxRedirects);
   if (result.body.length > opts.maxBytes) {
     throw new UrlSnapshotError(
-      `response from ${result.url} exceeds the --max-bytes limit (${opts.maxBytes} bytes)`,
+      `response from ${redactUrlCredentials(result.url)} exceeds the --max-bytes limit (${opts.maxBytes} bytes)`,
     );
   }
   return {

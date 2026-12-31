@@ -1,4 +1,9 @@
 import { FAKE_LLM_ENDPOINT, isFakeLlmEnabled } from '../llm-fake-stub.js';
+import {
+  parseBooleanAllowlist,
+  YES_NO_BOOL_FALSY,
+  YES_NO_BOOL_TRUTHY,
+} from './boolean.js';
 import { initializeProjectConfig } from './project-config.js';
 
 initializeProjectConfig();
@@ -19,8 +24,11 @@ initializeProjectConfig();
 const DEFAULT_MAX_TOKENS = 500;
 
 export function isContextualRetrievalEnabled(): boolean {
-  const raw = (process.env.KB_CONTEXTUAL_RETRIEVAL ?? '').trim().toLowerCase();
-  return raw === 'on' || raw === 'true' || raw === '1' || raw === 'yes';
+  return parseBooleanAllowlist(process.env.KB_CONTEXTUAL_RETRIEVAL, {
+    truthy: YES_NO_BOOL_TRUTHY,
+    falsy: YES_NO_BOOL_FALSY,
+    defaultValue: false,
+  });
 }
 
 export function resolveContextualMaxTokens(): number {
@@ -68,7 +76,7 @@ export const CONTEXTUAL_RETRY_AFTER_MS = {
   llm_malformed: 60 * 60 * 1_000,         // 1h
   llm_truncated: 60 * 60 * 1_000,         // 1h — completion hit max_tokens; retry after the operator raises the budget
   llm_refusal: 72 * 60 * 60 * 1_000,      // 72h
-  llm_throttled: 15 * 60 * 1_000,         // 15min — provider quota frees as in-flight calls drain
+  llm_throttled: 15 * 60 * 1_000,         // 15min — provider quota or shared breaker cooldown frees as calls drain
   truncated_doc: Number.POSITIVE_INFINITY, // never until file changes
 } as const;
 

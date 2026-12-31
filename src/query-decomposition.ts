@@ -4,10 +4,7 @@ import { chunkIdFromMetadata } from './rrf.js';
 import { defaultDecompositionCache } from './decomposition-cache.js';
 import type { DecompositionCache } from './decomposition-cache.js';
 import { resolveLlmProvider } from './config/llm-provider.js';
-import {
-  redactOutboundLlmMessages,
-  resolveLlmOutboundRedactionEnabled,
-} from './outbound-redaction.js';
+import { clampTimeoutMs, MAX_SETTIMEOUT_MS } from './config/provider.js';
 import { readLlmContextPolicy } from './sensitivity-policy.js';
 
 export const QUERY_DECOMPOSITION_SCHEMA_VERSION = 'kb.search.query-decomposition.v1';
@@ -199,18 +196,14 @@ export function createLocalLlmQueryDecomposer(
           temperature: 0,
           timeoutMs: options.timeoutMs ?? 30_000,
           retry: false,
-          // Issue #1348 — the query text can carry secrets; scrub before the
-          // payload crosses the boundary to a remote endpoint.
-          messages: redactOutboundLlmMessages(
-            [
-              {
-                role: 'system',
-                content: 'Return strict JSON: {"subqueries":["..."]}. Split multi-hop retrieval questions into concise evidence-seeking subqueries.',
-              },
-              { role: 'user', content: query },
-            ],
-            resolveLlmOutboundRedactionEnabled(process.env, endpoint),
-          ),
+          // Issue #1348 — callChatCompletion enforces outbound secret redaction centrally.
+          messages: [
+            {
+              role: 'system',
+              content: 'Return strict JSON: {"subqueries":["..."]}. Split multi-hop retrieval questions into concise evidence-seeking subqueries.',
+            },
+            { role: 'user', content: query },
+          ],
         });
         const parsed = parseLlmSubqueries(result.content);
         if (parsed.length === 0) return fallback.decompose(query);
@@ -248,29 +241,25 @@ export function createLocalLlmQueryDecomposer(
           temperature: 0,
           timeoutMs: options.timeoutMs ?? 30_000,
           retry: false,
-          // Issue #1348 — evidence text is arbitrary KB content; scrub secrets
-          // before the payload reaches a remote endpoint.
-          messages: redactOutboundLlmMessages(
-            [
-              {
-                role: 'system',
-                content: 'Return strict JSON: {"sufficient":boolean,"missing_aspects":["..."]}. Judge whether the evidence set, as a set, covers the question.',
-              },
-              {
-                role: 'user',
-                content: JSON.stringify({
-                  query,
-                  subqueries: history.map((entry) => entry.query),
-                  evidence: llmEvidence.slice(0, 20).map((entry) => ({
-                    id: entry.id,
-                    source: entry.source,
-                    text: entry.content.slice(0, 800),
-                  })),
-                }),
-              },
-            ],
-            resolveLlmOutboundRedactionEnabled(process.env, endpoint),
-          ),
+          // Issue #1348 — callChatCompletion enforces outbound secret redaction centrally.
+          messages: [
+            {
+              role: 'system',
+              content: 'Return strict JSON: {"sufficient":boolean,"missing_aspects":["..."]}. Judge whether the evidence set, as a set, covers the question.',
+            },
+            {
+              role: 'user',
+              content: JSON.stringify({
+                query,
+                subqueries: history.map((entry) => entry.query),
+                evidence: llmEvidence.slice(0, 20).map((entry) => ({
+                  id: entry.id,
+                  source: entry.source,
+                  text: entry.content.slice(0, 800),
+                })),
+              }),
+            },
+          ],
           beforeAttempt: assertEvidencePolicy,
         });
         const parsed = parseLlmSufficiency(result.content);
@@ -359,10 +348,15 @@ export async function runQueryDecomposition(
     totalCandidates += retrieved.length;
 
     const evidenceIds: string[] = [];
+    const seenInSubquery = new Set<string>();
     let newEvidenceCount = 0;
     let redundantEvidenceCount = 0;
     for (const candidate of retrieved) {
       const id = chunkIdFromMetadata(candidate.metadata);
+      if (seenInSubquery.has(id)) {
+        continue;
+      }
+      seenInSubquery.add(id);
       evidenceIds.push(id);
       const existing = evidenceById.get(id);
       if (existing !== undefined) {
@@ -549,10 +543,12 @@ async function callProviderWithinDeadline<T>(
 ): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
   const remainingMs = deadline - now();
   if (remainingMs <= 0) return { timedOut: true };
+  // Clamp to Node's 32-bit setTimeout ceiling so huge budgets do not overflow to 1ms (#1607).
+  const clampedMs = clampTimeoutMs(remainingMs, MAX_SETTIMEOUT_MS);
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const timeout = new Promise<typeof PROVIDER_TIMEOUT>((resolve) => {
-      timer = setTimeout(() => resolve(PROVIDER_TIMEOUT), remainingMs);
+      timer = setTimeout(() => resolve(PROVIDER_TIMEOUT), clampedMs);
     });
     const pending = call();
     // Prevent an unhandledRejection if the timeout wins the race and `call()`
@@ -673,7 +669,9 @@ function chunkIndex(metadata: Record<string, unknown>): number | null {
   const raw = metadata.chunkIndex;
   if (typeof raw === 'number' && Number.isSafeInteger(raw)) return raw;
   if (typeof raw === 'string') {
-    const parsed = Number(raw);
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
     if (Number.isSafeInteger(parsed)) return parsed;
   }
   return null;

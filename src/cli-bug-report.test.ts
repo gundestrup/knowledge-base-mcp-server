@@ -287,6 +287,315 @@ describe('doctor bug-report bundle', () => {
       await fsp.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('closes env, JSON-key, tail-boundary, and flag redaction bypasses (#1504)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-bug-report-bypasses-'));
+    const boundarySecret = 'BoundarySecretToken987654321';
+    const kbCreds = ['kb-creds', 'plain', '888'].join('-');
+    const stderrPrefix = `${'x'.repeat(200)}Authorization: Bearer ${boundarySecret}`;
+    const stderrSuffix = 'y'.repeat(16 * 1024 - 10);
+    try {
+      const result = await createDoctorBugReportBundle({
+        outputParentDir: tempDir,
+        env: {
+          OPENAI_TOKEN: 'openai-token-plain-111',
+          HUGGINGFACE_TOKEN: 'hf-token-plain-222',
+          OLLAMA_TOKEN: 'ollama-token-plain-333',
+          KB_API_TOKEN: 'kb-api-token-plain-444',
+          MCP_TOKEN: 'mcp-token-plain-555',
+          KB_AUTH: 'kb-auth-plain-666',
+          KB_PASS: 'kb-pass-plain-777',
+          KB_CREDENTIALS: kbCreds,
+          KB_MAX_TOKENS: '512',
+        },
+        buildDoctorReport: async () => minimalDoctorReport(),
+        runStats: async () => {
+          process.stdout.write(JSON.stringify({
+            password: 'stats-plain-password-99',
+            api_key: 'stats-plain-api-key-88',
+          }));
+          process.stderr.write(`${stderrPrefix}${stderrSuffix}`);
+          return 0;
+        },
+        runLogs: async () => {
+          process.stdout.write(JSON.stringify({
+            events: [{ token: 'log-plain-token-abc123' }],
+          }));
+          return 0;
+        },
+        command: [
+          process.execPath,
+          '-e',
+          `process.stderr.write(${JSON.stringify(`${stderrPrefix}${stderrSuffix}`)});`,
+          '--',
+          '--credentials=super-creds-value-123',
+          '--auth',
+          'super-auth-value-456',
+          '--pass',
+          'super-pass-value-789',
+        ],
+      });
+
+      const runtime = await fsp.readFile(path.join(result.bundle_dir, 'runtime.json'), 'utf-8');
+      expect(runtime).toContain('"name": "KB_MAX_TOKENS"');
+      expect(runtime).toContain('"value": "512"');
+      const bundleText = await readBundleText(result.bundle_dir, result.files);
+      for (const secret of [
+        'openai-token-plain-111',
+        'hf-token-plain-222',
+        'ollama-token-plain-333',
+        'kb-api-token-plain-444',
+        'mcp-token-plain-555',
+        'kb-auth-plain-666',
+        'kb-pass-plain-777',
+        kbCreds,
+        'stats-plain-password-99',
+        'stats-plain-api-key-88',
+        'log-plain-token-abc123',
+        boundarySecret,
+        'super-creds-value-123',
+        'super-auth-value-456',
+        'super-pass-value-789',
+      ]) {
+        expect(bundleText).not.toContain(secret);
+      }
+      const command = JSON.parse(
+        await fsp.readFile(path.join(result.bundle_dir, 'command.json'), 'utf-8'),
+      ) as { command: string[] };
+      expect(command.command).toContain('--credentials=[REDACTED]');
+      expect(command.command).toContain('--auth');
+      expect(command.command).toContain('--pass');
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts array items and numeric values under sensitive JSON keys while preserving counts (#1531)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-bug-report-json-arrays-'));
+    try {
+      const result = await createDoctorBugReportBundle({
+        outputParentDir: tempDir,
+        buildDoctorReport: async () => minimalDoctorReport(),
+        runStats: async () => {
+          process.stdout.write(JSON.stringify({
+            credentials: ['plain-cred', '', '[REDACTED]'],
+            token: 123456789,
+            nested_tokens: { api_key: [987654321, ['nested-plain-cred']] },
+            max_tokens: 512,
+            token_count: 42,
+            auth_enabled: true,
+          }));
+          return 0;
+        },
+        runLogs: async () => {
+          process.stdout.write(JSON.stringify({
+            events: [
+              {
+                authorization: ['log-array-secret'],
+                secret: 0,
+                password: null,
+                auth: true,
+              },
+            ],
+          }));
+          return 0;
+        },
+      });
+
+      const stats = JSON.parse(
+        await fsp.readFile(path.join(result.bundle_dir, 'stats.json'), 'utf-8'),
+      ) as { payload: Record<string, unknown> };
+      expect(stats.payload).toEqual({
+        credentials: ['[REDACTED]', '', '[REDACTED]'],
+        token: '[REDACTED]',
+        nested_tokens: { api_key: ['[REDACTED]', ['[REDACTED]']] },
+        max_tokens: 512,
+        token_count: 42,
+        auth_enabled: true,
+      });
+
+      const logs = JSON.parse(
+        await fsp.readFile(path.join(result.bundle_dir, 'logs-recent.json'), 'utf-8'),
+      ) as { payload: { events: Array<Record<string, unknown>> } };
+      expect(logs.payload.events[0]).toEqual({
+        authorization: ['[REDACTED]'],
+        secret: '[REDACTED]',
+        password: null,
+        auth: true,
+      });
+
+      const bundleText = await readBundleText(result.bundle_dir, result.files);
+      expect(bundleText).not.toContain('plain-cred');
+      expect(bundleText).not.toContain('123456789');
+      expect(bundleText).not.toContain('987654321');
+      expect(bundleText).not.toContain('nested-plain-cred');
+      expect(bundleText).not.toContain('log-array-secret');
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates sensitivity into objects nested under sensitive keys and arrays (#1552)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-bug-report-nested-sensitive-'));
+    try {
+      const result = await createDoctorBugReportBundle({
+        outputParentDir: tempDir,
+        buildDoctorReport: async () => minimalDoctorReport(),
+        runStats: async () => {
+          process.stdout.write(JSON.stringify({
+            credentials: [{ name: 'db', value: 'plain-in-array-object' }],
+            auth: { user: 'alice', nested: { detail: 'plain-in-nested-object' } },
+          }));
+          return 0;
+        },
+        runLogs: async () => 0,
+      });
+
+      const stats = JSON.parse(
+        await fsp.readFile(path.join(result.bundle_dir, 'stats.json'), 'utf-8'),
+      ) as { payload: Record<string, unknown> };
+      expect(stats.payload).toEqual({
+        credentials: [{ name: '[REDACTED]', value: '[REDACTED]' }],
+        auth: { user: '[REDACTED]', nested: { detail: '[REDACTED]' } },
+      });
+      const bundleText = await readBundleText(result.bundle_dir, result.files);
+      expect(bundleText).not.toContain('plain-in-array-object');
+      expect(bundleText).not.toContain('plain-in-nested-object');
+      expect(bundleText).not.toContain('alice');
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts user-only URL creds, URL query/fragment params, camelCase keys, and -u flags (#1573)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-bug-report-urls-camel-'));
+    try {
+      const report = minimalDoctorReport();
+      report.llm_endpoint.endpoint = 'https://urltok123@llm.example/v1?key=qsecret456#sig=fsecret789';
+      const result = await createDoctorBugReportBundle({
+        outputParentDir: tempDir,
+        env: {
+          OPENAI_BASE_URL: 'https://envtok123@proxy.example/v1?api_key=envq456#signature=envf789',
+        },
+        buildDoctorReport: async () => report,
+        runStats: async () => {
+          process.stdout.write(JSON.stringify({
+            bearerToken: 'camel-bearer-secret-111',
+            dbPass: 'camel-pass-secret-222',
+            passWord: 'mixed-password-secret-333',
+            userPassWord: 'mixed-user-password-secret-444',
+            passWd: 'mixed-passwd-secret-555', // pragma: allowlist secret gitleaks:allow
+            maxTokens: 512,
+            tokenCount: 12,
+          }));
+          return 0;
+        },
+        runLogs: async () => 0,
+        command: [
+          process.execPath,
+          '-e',
+          'process.exit(0)',
+          '--',
+          '-u',
+          'alice:curlpass123',
+          '-ubob:attachedpass456',
+          '--user=carol:eqpass789',
+        ],
+      });
+
+      const bundleText = await readBundleText(result.bundle_dir, result.files);
+      for (const secret of [
+        'urltok123',
+        'qsecret456',
+        'fsecret789',
+        'envtok123',
+        'envq456',
+        'envf789',
+        'camel-bearer-secret-111',
+        'camel-pass-secret-222',
+        'mixed-password-secret-333',
+        'mixed-user-password-secret-444',
+        'mixed-passwd-secret-555',
+        'curlpass123',
+        'attachedpass456',
+        'eqpass789',
+      ]) {
+        expect(bundleText).not.toContain(secret);
+      }
+      const stats = JSON.parse(
+        await fsp.readFile(path.join(result.bundle_dir, 'stats.json'), 'utf-8'),
+      ) as { payload: Record<string, unknown> };
+      expect(stats.payload).toEqual({
+        bearerToken: '[REDACTED]',
+        dbPass: '[REDACTED]',
+        passWord: '[REDACTED]',
+        userPassWord: '[REDACTED]',
+        passWd: '[REDACTED]',
+        maxTokens: 512,
+        tokenCount: 12,
+      });
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts matrix params, extra JSON keys, OPENAI_ADMIN_KEY, and --oauth2-bearer (#1612)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-bug-report-1612-'));
+    try {
+      const report = minimalDoctorReport();
+      report.llm_endpoint.endpoint = 'https://example.com/app;jsessionid=jsess-test-1612?token=qtok-test-1612#sig=sig-test-1612';
+      const result = await createDoctorBugReportBundle({
+        outputParentDir: tempDir,
+        buildDoctorReport: async () => report,
+        env: {
+          OPENAI_ADMIN_KEY: 'admin-key-test-1612',
+          OPENAI_BASE_URL: 'https://example.com/x;foo=bar?api_key=qkey-test-1612',
+          OPENAI_ORGANIZATION: 'https://tok;v=1@example.com/path;jsessionid=org-jsess-1612',
+        },
+        runStats: async () => {
+          process.stdout.write(JSON.stringify({
+            accessKey: 'ak-test-1612',
+            tokenValue: 'tv-test-1612',
+            jwt: 'jwt-test-1612',
+            authHeader: 'ah-test-1612',
+            safeField: 'keep-me',
+          }));
+          return 0;
+        },
+        runLogs: async () => 0,
+        command: [
+          process.execPath,
+          '-e',
+          'process.exit(0)',
+          '--',
+          '--oauth2-bearer',
+          'oauth-bearer-test-1612',
+        ],
+        now: new Date('2026-06-20T12:00:00.000Z'),
+      });
+      const bundleText = await readBundleText(result.bundle_dir, result.files);
+      for (const secret of [
+        'admin-key-test-1612',
+        'jsess-test-1612',
+        'qtok-test-1612',
+        'sig-test-1612',
+        'qkey-test-1612',
+        'tok;v=1',
+        'org-jsess-1612',
+        'oauth-bearer-test-1612',
+        'ak-test-1612',
+        'tv-test-1612',
+        'jwt-test-1612',
+        'ah-test-1612',
+      ]) {
+        expect(bundleText).not.toContain(secret);
+      }
+      expect(bundleText).toContain('keep-me');
+      expect(bundleText).toContain('foo=bar');
+    } finally {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 async function readBundleText(bundleDir: string, files: string[]): Promise<string> {

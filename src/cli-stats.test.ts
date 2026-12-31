@@ -133,6 +133,8 @@ function contextualBlock(
     covered_chunks: 4,
     null_preface_chunks: 0,
     coverage_pct: 100,
+    indexed_covered_chunks: 4,
+    indexed_coverage_pct: 100,
     cache_bytes: 1024,
     model: 'mock-llm',
     generator: 'contextual-preface.v1',
@@ -347,8 +349,12 @@ describe('kb stats CLI', () => {
     expect(code).toBe(0);
     const out = stdout.join('');
     expect(out).toContain('# KB Stats');
-    expect(out).toContain('| alpha | 2 | 4 | 16 | 2026-05-09T18:42:18.460Z |');
-    expect(out).toContain('| beta | 1 | 3 | 100 | never |');
+    expect(out).toContain([
+      '| Knowledge base | Files | Chunks | Bytes | Last indexed             |',
+      '| -------------- | ----: | -----: | ----: | ------------------------ |',
+      '| alpha          |     2 |      4 |    16 | 2026-05-09T18:42:18.460Z |',
+      '| beta           |     1 |      3 |   100 | never                    |',
+    ].join('\n'));
     expect(out).toContain('- Provider: ollama');
     expect(out).toContain('- Model: nomic-embed-text:latest');
     expect(out).toContain('- Index type: flat');
@@ -532,16 +538,20 @@ describe('kb stats CLI', () => {
   it('renders a Contextual Retrieval section in markdown when sidecars exist (#409)', async () => {
     const withContext = payload();
     withContext.knowledge_bases.alpha.contextual_preface = contextualBlock({
-      reindex_state: 'partial',
+      reindex_state: 'stale',
       covered_chunks: 54,
       null_preface_chunks: 7,
       coverage_pct: 88.5,
+      indexed_covered_chunks: 0,
+      indexed_coverage_pct: 0,
       failures: { retry_pending: 3, by_error_code: { llm_unreachable: 5, llm_malformed: 2 } },
     });
     withContext.knowledge_bases.beta.contextual_preface = contextualBlock({
       reindex_state: 'never',
       covered_chunks: 0,
       coverage_pct: 0,
+      indexed_covered_chunks: 0,
+      indexed_coverage_pct: 0,
     });
     const { deps, stdout } = makeDeps({ payload: withContext });
 
@@ -551,9 +561,158 @@ describe('kb stats CLI', () => {
     const out = stdout.join('');
     expect(out).toContain('## Contextual Retrieval');
     expect(out).toContain('- Feature flag: enabled');
-    // The `partial` KB renders; the `never` KB is folded away.
-    expect(out).toContain('| alpha | partial | 88.5% | 54 | 7 | 3 | llm_unreachable=5, llm_malformed=2 |');
-    expect(out).not.toContain('| beta | never |');
+    // The `stale` KB renders; the `never` KB is folded away.
+    expect(out).toContain([
+      '| Knowledge base | State |  Indexed | Sidecar | Covered | Failed | Retry-pending | Top errors                         |',
+      '| -------------- | ----- | -------: | ------: | ------: | -----: | ------------: | ---------------------------------- |',
+      '| alpha          | stale | 0 (0.0%) |   88.5% |      54 |      7 |             3 | llm_unreachable=5, llm_malformed=2 |',
+    ].join('\n'));
+    expect(out.split('## Contextual Retrieval')[1]).not.toContain('| beta');
+  });
+
+  it('aligns tables dynamically to the widest values including escaped cells and handles empty KBs', () => {
+    const wide = payload();
+    wide.knowledge_bases = {
+      'a|b': {
+        file_count: 123456,
+        chunk_count: 7890123,
+        total_bytes_indexed: 987654321,
+        last_updated_at: '2026-05-09T18:42:18.460Z',
+        contextual_preface: contextualBlock({
+          reindex_state: 'partial',
+          covered_chunks: 11561,
+          null_preface_chunks: 488,
+          coverage_pct: 95.9,
+          indexed_covered_chunks: 1200,
+          indexed_coverage_pct: 10.0,
+          failures: { retry_pending: 488, by_error_code: { truncated_doc: 488 } },
+        }),
+      },
+      'agentic-capability-reports': {
+        file_count: 2,
+        chunk_count: 4,
+        total_bytes_indexed: 16,
+        last_updated_at: null,
+        contextual_preface: contextualBlock({
+          reindex_state: 'completed',
+          covered_chunks: 163,
+          null_preface_chunks: 0,
+          coverage_pct: 100,
+          indexed_covered_chunks: 4,
+          indexed_coverage_pct: 100,
+          failures: { retry_pending: 0, by_error_code: {} },
+        }),
+      },
+    };
+    const wideOut = formatStatsMarkdown(wide);
+    expect(wideOut).toContain([
+      '| Knowledge base             |   Files |    Chunks |       Bytes | Last indexed             |',
+      '| -------------------------- | ------: | --------: | ----------: | ------------------------ |',
+      '| a\\|b                       | 123,456 | 7,890,123 | 987,654,321 | 2026-05-09T18:42:18.460Z |',
+      '| agentic-capability-reports |       2 |         4 |          16 | never                    |',
+    ].join('\n'));
+    expect(wideOut).toContain([
+      '| Knowledge base             | State     |       Indexed | Sidecar | Covered | Failed | Retry-pending | Top errors        |',
+      '| -------------------------- | --------- | ------------: | ------: | ------: | -----: | ------------: | ----------------- |',
+      '| a\\|b                       | partial   | 1,200 (10.0%) |   95.9% |  11,561 |    488 |           488 | truncated_doc=488 |',
+      '| agentic-capability-reports | completed |    4 (100.0%) |  100.0% |     163 |      0 |             0 | —                 |',
+    ].join('\n'));
+
+    const empty = payload();
+    empty.knowledge_bases = {};
+    expect(formatStatsMarkdown(empty)).toContain([
+      '| Knowledge base | Files | Chunks | Bytes | Last indexed |',
+      '| -------------- | ----: | -----: | ----: | ------------ |',
+    ].join('\n'));
+  });
+
+  it('aligns markdown tables using terminal display width for CJK, combining marks, and emoji (#1584)', () => {
+    const unicode = payload();
+    unicode.knowledge_bases = {
+      '日本語': {
+        file_count: 1,
+        chunk_count: 2,
+        total_bytes_indexed: 30,
+        last_updated_at: null,
+      },
+      'cafe\u0301': {
+        file_count: 2,
+        chunk_count: 4,
+        total_bytes_indexed: 40,
+        last_updated_at: null,
+      },
+      '🚀ops': {
+        file_count: 3,
+        chunk_count: 6,
+        total_bytes_indexed: 50,
+        last_updated_at: null,
+      },
+      '🇺🇸': {
+        file_count: 4,
+        chunk_count: 8,
+        total_bytes_indexed: 60,
+        last_updated_at: null,
+      },
+      'plain': {
+        file_count: 5,
+        chunk_count: 10,
+        total_bytes_indexed: 70,
+        last_updated_at: null,
+      },
+    };
+    const out = formatStatsMarkdown(unicode);
+    // All KB names have display width <= 14 (header "Knowledge base").
+    // Visually: '日本語' = 6 -> +8 spaces, 'cafe\u0301' = 4 -> +10 spaces,
+    // '🚀ops' = 5 -> +9 spaces, '🇺🇸' = 2 -> +12 spaces, 'plain' = 5 -> +9 spaces.
+    expect(out).toContain([
+      '| Knowledge base | Files | Chunks | Bytes | Last indexed |',
+      '| -------------- | ----: | -----: | ----: | ------------ |',
+      '| 🇺🇸             |     4 |      8 |    60 | never        |',
+      '| 🚀ops          |     3 |      6 |    50 | never        |',
+      `| cafe\u0301           |     2 |      4 |    40 | never        |`,
+      '| plain          |     5 |     10 |    70 | never        |',
+      '| 日本語         |     1 |      2 |    30 | never        |',
+    ].join('\n'));
+
+    // Also verify a cell wider than the header ("Knowledge base" = 14 cols)
+    // widens the header and separator using display width rather than UTF-16 length.
+    const wider = payload();
+    wider.knowledge_bases = {
+      '日本語ドキュメント検索基地': { // 13 CJK chars = 26 display columns
+        file_count: 1,
+        chunk_count: 2,
+        total_bytes_indexed: 10,
+        last_updated_at: null,
+        contextual_preface: contextualBlock({
+          reindex_state: 'completed',
+          covered_chunks: 2,
+          null_preface_chunks: 0,
+          coverage_pct: 100,
+          indexed_covered_chunks: 2,
+          indexed_coverage_pct: 100,
+          failures: { retry_pending: 0, by_error_code: {} },
+        }),
+      },
+      'cafe\u0301-notes': { // display width 10, UTF-16 length 11
+        file_count: 1,
+        chunk_count: 2,
+        total_bytes_indexed: 10,
+        last_updated_at: null,
+      },
+    };
+    const widerOut = formatStatsMarkdown(wider);
+    expect(widerOut).toContain([
+      '| Knowledge base             | Files | Chunks | Bytes | Last indexed |',
+      '| -------------------------- | ----: | -----: | ----: | ------------ |',
+      `| cafe\u0301-notes                 |     1 |      2 |    10 | never        |`,
+      '| 日本語ドキュメント検索基地 |     1 |      2 |    10 | never        |',
+    ].join('\n'));
+    // U+2014 em dash counts as width 1 in the Top errors column.
+    expect(widerOut).toContain([
+      '| Knowledge base             | State     |    Indexed | Sidecar | Covered | Failed | Retry-pending | Top errors |',
+      '| -------------------------- | --------- | ---------: | ------: | ------: | -----: | ------------: | ---------- |',
+      '| 日本語ドキュメント検索基地 | completed | 2 (100.0%) |  100.0% |       2 |      0 |             0 | —          |',
+    ].join('\n'));
   });
 
   it('folds the contextual section to one line when no KB has sidecars (#409)', () => {

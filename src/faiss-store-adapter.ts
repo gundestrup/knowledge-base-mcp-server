@@ -318,10 +318,11 @@ export class FaissStoreAdapter implements SearchIndexAdapter {
     getQueryEmbedding: () => Promise<QueryEmbeddingLookup>;
   }): Promise<ScoredFaissDocument[]> {
     // Native faiss::IndexFlat::search aborts the process with SIGABRT when
-    // k <= 0 or ntotal === 0 (mirroring HnswIndexAdapter's guard). Check
-    // `store.index?.ntotal` defensively so lightweight unit-test mocks without
-    // a native index handle continue to exercise the adapter.
-    if (options.k <= 0) return [];
+    // k <= 0, non-finite (e.g. NaN/Infinity), non-integer, or ntotal === 0
+    // (mirroring HnswIndexAdapter's guard). Check `store.index?.ntotal`
+    // defensively so lightweight unit-test mocks without a native index handle
+    // continue to exercise the adapter.
+    if (!Number.isSafeInteger(options.k) || options.k <= 0) return [];
     const indexHandle = (this.store as unknown as { index?: { ntotal?: () => number } }).index;
     if (typeof indexHandle?.ntotal === 'function' && indexHandle.ntotal() === 0) return [];
     const vectorSearch = getVectorSearch(this.store);
@@ -414,6 +415,18 @@ export class FaissStoreAdapter implements SearchIndexAdapter {
     for (const doc of getDocstoreMap(this.store).values()) {
       const kb = doc.metadata?.knowledgeBase;
       if (typeof kb === 'string') {
+        counts[kb] = (counts[kb] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }
+
+  contextualPrefaceCountsByKnowledgeBase(): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const doc of getDocstoreMap(this.store).values()) {
+      const kb = doc.metadata?.knowledgeBase;
+      const preface = (doc.metadata as { contextual_preface?: unknown } | undefined)?.contextual_preface;
+      if (typeof kb === 'string' && typeof preface === 'string' && preface.length > 0) {
         counts[kb] = (counts[kb] ?? 0) + 1;
       }
     }

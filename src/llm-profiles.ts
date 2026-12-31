@@ -96,8 +96,11 @@ export function leasePath(name: string): string {
 }
 
 export function assertProfileName(name: string): void {
-  if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
-    throw new Error(`invalid LLM profile name "${name}" (expected letters, numbers, dot, underscore, or dash)`);
+  if (!/^[A-Za-z0-9_.-]+$/.test(name) || name.startsWith('.') || name.includes('..')) {
+    throw new Error(
+      `invalid LLM profile name "${name}" ` +
+      '(expected letters, numbers, dot, underscore, or dash; cannot start with "." or contain "..")',
+    );
   }
 }
 
@@ -272,6 +275,9 @@ export async function unmanagedInstallDisappeared(profile: ManagedLlmProfile): P
 }
 
 function parseProfile(value: unknown): LlmProfile {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('invalid LLM profile: expected a JSON object');
+  }
   const p = value as Partial<LlmProfile>;
   if (p.schema_version !== LLM_PROFILE_SCHEMA_VERSION) {
     throw new Error('invalid LLM profile schema_version');

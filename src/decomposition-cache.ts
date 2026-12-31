@@ -1,7 +1,13 @@
 import { createHash } from 'crypto';
 import * as path from 'path';
+import {
+  EXTENDED_BOOL_FALSY,
+  EXTENDED_BOOL_TRUTHY,
+  parseBooleanAllowlist,
+} from './config/boolean.js';
 import { FAISS_INDEX_PATH } from './config/paths.js';
 import { DiskTieredJsonCache, LruMap } from './disk-cache-utils.js';
+import { updateHashWithLengthPrefixedFields } from './query-cache.js';
 
 export const DECOMPOSITION_CACHE_SCHEMA_VERSION = 'kb.search.query-decomposition.v1';
 export const DEFAULT_DECOMPOSITION_CACHE_LRU_MAX = 256;
@@ -44,8 +50,11 @@ interface DecompositionCacheRecord {
 export function isDecompositionCacheEnabled(
   raw: string | undefined = readEnvironment('KB_DECOMPOSE_CACHE_ENABLED'),
 ): boolean {
-  const value = (raw ?? '').trim().toLowerCase();
-  return value === 'on' || value === 'true' || value === '1' || value === 'yes' || value === 'enabled';
+  return parseBooleanAllowlist(raw, {
+    truthy: EXTENDED_BOOL_TRUTHY,
+    falsy: EXTENDED_BOOL_FALSY,
+    defaultValue: false,
+  });
 }
 
 export function resolveDecompositionCacheLruMax(
@@ -69,13 +78,11 @@ export function normalizeDecompositionQuery(query: string): string {
 }
 
 export function decompositionCacheKey(modelId: string, query: string): string {
-  return createHash('sha256')
-    .update(DECOMPOSITION_CACHE_SCHEMA_VERSION)
-    .update('\x1f')
-    .update(modelId)
-    .update('\x1f')
-    .update(normalizeDecompositionQuery(query))
-    .digest('hex');
+  return updateHashWithLengthPrefixedFields(createHash('sha256'), [
+    DECOMPOSITION_CACHE_SCHEMA_VERSION,
+    modelId,
+    normalizeDecompositionQuery(query),
+  ]).digest('hex');
 }
 
 export function decompositionCacheRoot(indexPath: string = FAISS_INDEX_PATH): string {

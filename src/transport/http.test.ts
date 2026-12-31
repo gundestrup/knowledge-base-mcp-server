@@ -44,6 +44,7 @@ async function startHost(opts: {
   allowedHosts?: string[];
   authBackoff?: AuthBackoffConfig;
   maxSessions?: number;
+  sessionIdleTimeoutMs?: number;
   createMcpServer?: () => McpServer;
   metricsExporter?: () => Promise<string>;
   readinessProbe?: () => Promise<ReadinessPayload>;
@@ -64,6 +65,7 @@ async function startHost(opts: {
     metricsExporter: opts.metricsExporter,
     readinessProbe: opts.readinessProbe,
     readinessTimeoutMs: opts.readinessTimeoutMs,
+    sessionIdleTimeoutMs: opts.sessionIdleTimeoutMs,
   });
   const server = await host.start();
   const addr = server.address() as AddressInfo;
@@ -424,11 +426,12 @@ describe('StreamableHttpHost — endpoints', () => {
       },
     });
 
-    const { client } = await connectClient(started.port);
+    const { client, transport } = await connectClient(started.port);
     await expect(client.listTools()).resolves.toEqual(
       expect.objectContaining({ tools: expect.any(Array) }),
     );
     await waitFor(() => started.host.sessionCount === 1);
+    await transport.terminateSession();
     await client.close();
     await waitFor(() => started.host.sessionCount === 0, 20000);
 
@@ -568,16 +571,65 @@ describe('StreamableHttpHost — endpoints', () => {
     }
   });
 
-  it('cleans up the session map when a client disconnects without DELETE', async () => {
+  it('keeps the session alive on client.close() without DELETE and cleans up on terminateSession() (#1516)', async () => {
     const started = await startHost({});
     stop = started.stop;
-    const { client } = await connectClient(started.port);
+    const { client, transport } = await connectClient(started.port);
     await expect(client.listTools()).resolves.toEqual(
       expect.objectContaining({ tools: expect.any(Array) }),
     );
     await waitFor(() => started.host.sessionCount === 1);
+    const sessionId = transport.sessionId!;
     await client.close();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(started.host.sessionCount).toBe(1);
+    const del = await request(started.port, {
+      method: 'DELETE',
+      path: '/mcp',
+      headers: {
+        Authorization: `Bearer ${VALID_TOKEN}`,
+        'Mcp-Session-Id': sessionId,
+      },
+    });
+    expect(del.statusCode).toBe(200);
     await waitFor(() => started.host.sessionCount === 0, 20000);
+  });
+
+  it('keeps the session alive when DELETE /mcp is rejected with HTTP 400 (#1571)', async () => {
+    const started = await startHost({});
+    stop = started.stop;
+    const { client, transport } = await connectClient(started.port);
+    try {
+      await waitFor(() => started.host.sessionCount === 1);
+      const sessionId = transport.sessionId!;
+      const rejected = await request(started.port, {
+        method: 'DELETE',
+        path: '/mcp',
+        headers: {
+          Authorization: `Bearer ${VALID_TOKEN}`,
+          'Mcp-Session-Id': sessionId,
+          'Mcp-Protocol-Version': '1999-01-01',
+        },
+      });
+      expect(rejected.statusCode).toBe(400);
+      expect(started.host.sessionCount).toBe(1);
+
+      const ping = await request(started.port, {
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Authorization: `Bearer ${VALID_TOKEN}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'Mcp-Session-Id': sessionId,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'ping' }),
+      });
+      expect(ping.statusCode).toBe(200);
+    } finally {
+      await transport.terminateSession().catch(() => {});
+      await client.close();
+    }
   });
 
   // ---------------------------------------------------------------------
@@ -794,6 +846,204 @@ describe('StreamableHttpHost — endpoints', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body)).toEqual({ status: 'ok' });
+  });
+
+  it('keeps an active session alive when the optional GET /mcp SSE stream disconnects (#1516)', async () => {
+    const started = await startHost({});
+    stop = started.stop;
+    const initRes = await request(started.port, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Authorization: `Bearer ${VALID_TOKEN}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'sse-disconnect-test', version: '1' },
+        },
+      }),
+    });
+    expect(initRes.statusCode).toBe(200);
+    const sessionId = String(initRes.headers['mcp-session-id']);
+    expect(started.host.sessionCount).toBe(1);
+
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: started.port,
+          method: 'GET',
+          path: '/mcp',
+          headers: {
+            Authorization: `Bearer ${VALID_TOKEN}`,
+            Accept: 'text/event-stream',
+            'Mcp-Session-Id': sessionId,
+          },
+        },
+        (res) => {
+          expect(res.statusCode).toBe(200);
+          res.destroy();
+          resolve();
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(started.host.sessionCount).toBe(1);
+
+    const listRes = await request(started.port, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Authorization: `Bearer ${VALID_TOKEN}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Session-Id': sessionId,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    });
+    expect(listRes.statusCode).toBe(200);
+  });
+
+  it('reclaims sessions abandoned without DELETE /mcp once the idle TTL elapses (#1516)', async () => {
+    const started = await startHost({ maxSessions: 1, sessionIdleTimeoutMs: 120 });
+    stop = started.stop;
+    const { client } = await connectClient(started.port);
+    await expect(client.listTools()).resolves.toEqual(
+      expect.objectContaining({ tools: expect.any(Array) }),
+    );
+    await waitFor(() => started.host.sessionCount === 1);
+    await client.close();
+
+    // Still alive right after GET /mcp disconnects...
+    expect(started.host.sessionCount).toBe(1);
+    // ...and reclaimed once idle TTL expires, freeing the maxSessions=1 slot.
+    await waitFor(() => started.host.sessionCount === 0, 2000);
+    const second = await connectClient(started.port);
+    try {
+      await waitFor(() => started.host.sessionCount === 1);
+      await second.transport.terminateSession();
+      await waitFor(() => started.host.sessionCount === 0, 2000);
+    } finally {
+      await second.client.close();
+    }
+  });
+
+  it('keeps an active session alive past the idle TTL while POST requests keep resetting it (#1516)', async () => {
+    const started = await startHost({ sessionIdleTimeoutMs: 180 });
+    stop = started.stop;
+    const { client } = await connectClient(started.port);
+    try {
+      await waitFor(() => started.host.sessionCount === 1);
+      for (let i = 0; i < 3; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        await expect(client.listTools()).resolves.toEqual(
+          expect.objectContaining({ tools: expect.any(Array) }),
+        );
+      }
+      expect(started.host.sessionCount).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('rejects non-canonical Origin headers and echoes normalized Origin (#1516)', async () => {
+    const started = await startHost({ allowedOrigins: ['https://allowed.example'] });
+    stop = started.stop;
+    for (const origin of [
+      'https://allowed.example/evil',
+      'https://user:pass@allowed.example',
+      'https://allowed.example?x=1',
+      'https://allowed.example#frag',
+      'https://allowed.example:443',
+      'https://allowed.example/',
+    ]) {
+      const res = await request(started.port, {
+        method: 'OPTIONS',
+        path: '/mcp',
+        headers: {
+          Origin: origin,
+          'Access-Control-Request-Method': 'POST',
+        },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    }
+
+    const ok = await request(started.port, {
+      method: 'OPTIONS',
+      path: '/mcp',
+      headers: {
+        Origin: 'HTTPS://ALLOWED.EXAMPLE',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    expect(ok.statusCode).toBe(204);
+    expect(ok.headers['access-control-allow-origin']).toBe('https://allowed.example');
+  });
+
+  it('rejects malformed allowed origin "null" on both OPTIONS and POST (#1607)', async () => {
+    const started = await startHost({ allowedOrigins: ['null'] });
+    stop = started.stop;
+    const preflight = await request(started.port, {
+      method: 'OPTIONS',
+      path: '/mcp',
+      headers: {
+        Origin: 'null',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    expect(preflight.statusCode).toBe(403);
+    expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
+
+    const post = await request(started.port, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Origin: 'null',
+        Authorization: `Bearer ${VALID_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    expect(post.statusCode).toBe(403);
+    expect(post.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('clamps sessionIdleTimeoutMs and readinessTimeoutMs above MAX_SETTIMEOUT_MS (#1607)', async () => {
+    const started = await startHost({
+      sessionIdleTimeoutMs: 2_147_483_648,
+      readinessTimeoutMs: 2_147_483_648,
+      readinessProbe: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return { status: 'ok', checks: [], failing_checks: [] };
+      },
+    });
+    stop = started.stop;
+    const readyRes = await request(started.port, {
+      method: 'GET',
+      path: '/ready',
+      headers: { Authorization: `Bearer ${VALID_TOKEN}` },
+    });
+    expect(readyRes.statusCode).toBe(200);
+
+    const { client } = await connectClient(started.port);
+    try {
+      await waitFor(() => started.host.sessionCount === 1);
+      await client.close();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(started.host.sessionCount).toBe(1);
+    } finally {
+      await client.close().catch(() => {});
+    }
   });
 });
 

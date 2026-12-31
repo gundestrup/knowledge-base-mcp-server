@@ -53,6 +53,7 @@ import {
   type SaveTranscriptInput,
   type SaveTranscriptResult,
 } from './ask-repl.js';
+import { formatLexicalCoverageFooter } from './mcp-retrieve-results.js';
 import { createTtyProgress } from './tty-progress.js';
 
 export {
@@ -321,6 +322,9 @@ export async function runAsk(rest: string[], deps: RunAskDeps = defaultRunAskDep
         process.stdout.write(`- ${kb}${c.path}${score}${chunk}\n`);
       }
     }
+    if (result.lexical_coverage !== undefined) {
+      process.stdout.write(`${result.citations.length > 0 ? '\n' : ''}${formatLexicalCoverageFooter(result.lexical_coverage)}\n`);
+    }
     // Issue #739 — the LLM/context provenance footers are non-essential
     // metadata; --quiet drops them so the answer + sources are all that print.
     if (args.verbosity !== 'quiet') {
@@ -496,12 +500,12 @@ export function parseAskArgs(rest: string[]): AskArgs {
     }
     if (raw.startsWith('--k=')) {
       const n = Number(raw.slice('--k='.length));
-      if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid --k: ${raw}`);
+      if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`invalid --k: ${raw}`);
       out.k = n; continue;
     }
     if (raw.startsWith('--context-budget-tokens=')) {
       const n = Number(raw.slice('--context-budget-tokens='.length));
-      if (!Number.isInteger(n) || n < MIN_ASK_CONTEXT_BUDGET_TOKENS) {
+      if (!Number.isSafeInteger(n) || n < MIN_ASK_CONTEXT_BUDGET_TOKENS) {
         throw new Error(`invalid --context-budget-tokens: ${raw}`);
       }
       out.contextBudgetTokens = n;
@@ -665,5 +669,11 @@ function reportAskFailure(
 }
 
 function requestedAskFormat(rest: string[]): 'md' | 'json' {
-  return rest.includes('--format=json') ? 'json' : 'md';
+  let format: 'md' | 'json' = 'md';
+  for (const raw of rest) {
+    if (raw === '--') break;
+    if (raw === '--format=json') format = 'json';
+    else if (raw === '--format=md') format = 'md';
+  }
+  return format;
 }

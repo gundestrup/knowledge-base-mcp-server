@@ -1,10 +1,17 @@
+import { clampTimeoutMs } from './config/provider.js';
 import { callFakeChatCompletion, isFakeLlmEnabled } from './llm-fake-stub.js';
 import {
   isOpenRouterEndpoint,
   OPENROUTER_DEFAULT_MODEL,
   resolveLlmProvider,
+  type LlmProviderKind,
 } from './config/llm-provider.js';
 import { llmCallMetrics } from './metrics-recording.js';
+import {
+  isRemoteLlmEndpoint,
+  redactOutboundLlmMessagesWithSummary,
+  resolveLlmOutboundRedactionEnabled,
+} from './outbound-redaction.js';
 import { normalizeLlmProvider, type LlmCallOperation } from './llm-taxonomy.js';
 import { providerBreakerRegistry } from './provider-breaker.js';
 import type {
@@ -62,6 +69,7 @@ const MAX_LLM_MAX_RETRIES = 5;
 const DEFAULT_LLM_RETRY_BASE_DELAY_MS = 250;
 const DEFAULT_LLM_RETRY_MAX_DELAY_MS = 2_000;
 const DEFAULT_LLM_RETRY_MAX_TOTAL_DELAY_MS = 5_000;
+const DEFAULT_LLM_TIMEOUT_MS = 180_000;
 
 /**
  * Parse an HTTP `Retry-After` header (delta-seconds or an HTTP-date) into ms.
@@ -99,16 +107,27 @@ export async function callChatCompletion(
   const operation = options.operation === null ? null : options.operation ?? 'ask';
   const providerResolution = resolveLlmProvider();
   const fake = isFakeLlmEnabled();
-  const providerLabel = fake ? 'fake' : normalizeLlmProvider(providerResolution.provider);
+  let providerLabel = fake ? 'fake' : normalizeLlmProvider(providerResolution.provider);
   const requestedModel = options.model ?? providerResolution.model ?? 'local-model';
   let attempts = 0;
   let result: ChatCompletionResult | undefined;
   let succeeded = false;
   try {
     if (fake) {
+      const endpoint = options.endpoint.trim() === '' ? options.endpoint : normalizeChatEndpoint(options.endpoint);
+      const redactEnabled =
+        options.redact ?? resolveLlmOutboundRedactionEnabled(process.env, endpoint);
+      const outbound = redactOutboundLlmMessagesWithSummary(options.messages, redactEnabled);
+      options.onRedacted?.(outbound.summary, outbound.messages);
       await options.beforeAttempt?.();
       attempts += 1;
-      result = withParsedUsage(await callFakeChatCompletion(options));
+      result = {
+        ...withParsedUsage(await callFakeChatCompletion({
+          ...options,
+          messages: outbound.messages,
+        })),
+        redactionSummary: outbound.summary,
+      };
       options.validateResponse?.(result);
       succeeded = true;
       return result;
@@ -123,11 +142,19 @@ export async function callChatCompletion(
     // non-OpenRouter host (e.g. the local fallback endpoint). An explicitly
     // passed `options.apiKey` is caller intent and is always sent.
     const openrouterTarget = isOpenRouterEndpoint(endpoint);
+    const effectiveProvider: LlmProviderKind = openrouterTarget ? 'openrouter' : 'local';
+    providerLabel = normalizeLlmProvider(effectiveProvider);
     const apiKey = options.apiKey ?? (openrouterTarget ? provider.apiKey : undefined);
-    const remote = apiKey !== undefined;
+    const localLoopback = !openrouterTarget && !isRemoteLlmEndpoint(endpoint);
+    // Central outbound secret redaction (issue #1522 / #1348): enforce on every
+    // direct callChatCompletion egress so callers cannot accidentally bypass it.
+    const redactEnabled =
+      options.redact ?? resolveLlmOutboundRedactionEnabled(process.env, endpoint);
+    const outbound = redactOutboundLlmMessagesWithSummary(options.messages, redactEnabled);
+    options.onRedacted?.(outbound.summary, outbound.messages);
     const payload: Record<string, unknown> = {
       model: requestedModel,
-      messages: options.messages,
+      messages: outbound.messages,
       temperature: options.temperature ?? 0.2,
       stream: options.stream !== undefined,
     };
@@ -135,16 +162,25 @@ export async function callChatCompletion(
       payload.max_tokens = options.maxTokens;
     }
     // `chat_template_kwargs` is a llama.cpp / vLLM extension; hosted providers
-    // (OpenRouter) reject or ignore unknown body fields, so only send it locally.
-    if (!remote) {
+    // (OpenRouter and non-loopback third-party hosts) reject or ignore unknown
+    // body fields, so only send it to loopback local servers (even when that
+    // local server uses a bearer API key).
+    if (localLoopback) {
       payload.chat_template_kwargs = { enable_thinking: false };
+      if (options.cachePrompt !== undefined) {
+        payload.cache_prompt = options.cachePrompt;
+      }
+      if (options.slotId !== undefined) {
+        payload.id_slot = options.slotId;
+      }
     }
-    if (provider.provider === 'openrouter') {
-      // Issue #1346 — the operator's OpenRouter guardrail only allows the
-      // DEFAULT model served by Cohere, so the provider pin (no fallback to a
-      // blocked provider) applies to that model alone; other configured models
-      // route normally. Hidden reasoning tokens count against max_tokens and
-      // can leave `content` null, so reasoning stays off for every model.
+    if (openrouterTarget) {
+      // Issue #1346 / #1517 — gate OpenRouter-only payload fields on the
+      // resolved endpoint, not KB_LLM_PROVIDER, so they never leak to local
+      // or third-party OpenAI-compatible servers. The operator's OpenRouter
+      // guardrail only allows the DEFAULT model served by Cohere, so the
+      // provider pin applies to that model alone; hidden reasoning tokens count
+      // against max_tokens and can leave `content` null, so reasoning stays off.
       if (requestedModel === OPENROUTER_DEFAULT_MODEL) {
         payload.provider = { only: ['cohere'], allow_fallbacks: false };
       }
@@ -164,23 +200,49 @@ export async function callChatCompletion(
     }
 
     const retryPolicy = resolveRetryPolicy(options.retry);
-    const breakerKey = llmProviderBreakerKey(provider.provider, endpoint, String(payload.model));
-    result = withParsedUsage(await providerBreakerRegistry.run(
-      breakerKey,
-      () => callChatCompletionWithRetry({
-        endpoint,
-        payload,
-        headers,
-        timeoutMs: options.timeoutMs,
-        stream: options.stream,
-        retryPolicy,
-        fetchImpl,
-        beforeAttempt: options.beforeAttempt,
-        validateResponse: options.validateResponse,
-        onAttempt: () => { attempts += 1; },
-      }),
-      { shouldRecordFailure: (err) => err instanceof LlmClientError && isTransientLlmClientError(err) },
-    ));
+    const breakerKey = llmProviderBreakerKey(effectiveProvider, endpoint, String(payload.model));
+    // Track errors raised by the caller-supplied `validateResponse` callback so
+    // HTTP 200 response rejections (e.g. contextual-preface refusals, #1509)
+    // still retry without counting as provider outages in the shared breaker.
+    let lastValidationError: { error: unknown } | undefined;
+    const validateResponse = options.validateResponse === undefined
+      ? undefined
+      : (response: ChatCompletionResult): void => {
+          try {
+            options.validateResponse!(response);
+            lastValidationError = undefined;
+          } catch (err) {
+            lastValidationError = { error: err };
+            throw err;
+          }
+        };
+    result = {
+      ...withParsedUsage(await providerBreakerRegistry.run(
+        breakerKey,
+        () => callChatCompletionWithRetry({
+          endpoint,
+          payload,
+          headers,
+          timeoutMs: options.timeoutMs,
+          stream: options.stream,
+          retryPolicy,
+          fetchImpl,
+          beforeAttempt: options.beforeAttempt,
+          validateResponse,
+          onAttempt: () => {
+            attempts += 1;
+            lastValidationError = undefined;
+          },
+        }),
+        {
+          shouldRecordFailure: (err) =>
+            !(lastValidationError !== undefined && err === lastValidationError.error)
+            && err instanceof LlmClientError
+            && isTransientLlmClientError(err),
+        },
+      )),
+      redactionSummary: outbound.summary,
+    };
     succeeded = true;
     return result;
   } finally {
@@ -262,10 +324,11 @@ async function callChatCompletionOnce(
 ): Promise<ChatCompletionResult> {
   let response: Response;
   const controller = new AbortController();
-  let timeout = setTimeout(() => controller.abort(), timeoutMs ?? 180_000);
+  const effectiveTimeoutMs = clampTimeoutMs(timeoutMs, DEFAULT_LLM_TIMEOUT_MS);
+  let timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   const resetStreamingIdleTimeout = () => {
     clearTimeout(timeout);
-    timeout = setTimeout(() => controller.abort(), timeoutMs ?? 180_000);
+    timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   };
   try {
     response = await fetchImpl(endpoint, {
@@ -369,7 +432,7 @@ async function readStreamingChatCompletion(
 
   try {
     while (!done) {
-      const chunk = await reader.read();
+      const chunk = await raceWithAbort(reader.read(), signal);
       onChunk();
       if (chunk.done) break;
       buffer += decoder.decode(chunk.value, { stream: true });
@@ -396,9 +459,10 @@ async function readStreamingChatCompletion(
     throw err;
   } finally {
     // Issue #1346 — exiting on `data: [DONE]` without cancelling left the
-    // keep-alive socket open; release it explicitly.
+    // keep-alive socket open; release it explicitly without blocking on a
+    // stalled/aborted stream.
     try {
-      await reader.cancel();
+      void reader.cancel().catch(() => {});
     } catch {
       // Best effort — an already-errored/cancelled stream rejects here.
     }
@@ -505,7 +569,7 @@ function parseStreamingEvent(data: string): unknown {
     // Issue #1346 — parsed JSON may be null/array/primitive; only objects can
     // carry an `error` field.
     const err = isRecord(parsed) ? parsed.error : undefined;
-    if (err !== undefined) {
+    if (err !== undefined && err !== null) {
       throw new LlmClientError(`local LLM streaming response returned error: ${extractErrorMessage(parsed)}`, {
         transient: false,
       });
@@ -645,23 +709,28 @@ export async function probeLlmEndpoint(
   const healthUrl = deriveHealthUrl(chatEndpoint);
   const providerResolution = resolveLlmProvider();
   const fake = isFakeLlmEnabled();
-  const provider: LlmProbeResult['provider'] = fake ? 'fake' : providerResolution.provider;
+  const openrouterTarget = isOpenRouterEndpoint(chatEndpoint);
+  const provider: LlmProbeResult['provider'] = fake
+    ? 'fake'
+    : (openrouterTarget ? 'openrouter' : 'local');
   const configuredModel = options.model ?? providerResolution.model ?? null;
   const warning = fake ? undefined : providerResolution.warning;
-  // Hosted providers (OpenRouter) expose no `/health` route; a GET there 404s.
-  // Skip the health probe for remote providers and judge readiness by the chat
-  // call alone.
-  const remote = providerResolution.remote;
+  // Hosted providers (OpenRouter) and the fake LLM stub expose no `/health`
+  // route. Skip the health probe (matching callChatCompletion) and judge
+  // readiness by the chat call alone.
+  const remote = fake || openrouterTarget;
   let healthOk = false;
   let healthDetail = '';
   if (remote) {
     healthOk = true;
-    healthDetail = 'remote provider (health check skipped)';
+    healthDetail = fake
+      ? 'fake provider (health check skipped)'
+      : 'remote provider (health check skipped)';
   } else {
     try {
       const health = await fetchImpl(healthUrl, {
         method: 'GET',
-        signal: AbortSignal.timeout(options.healthTimeoutMs ?? 3_000),
+        signal: AbortSignal.timeout(clampTimeoutMs(options.healthTimeoutMs, 3_000)),
       });
       healthOk = health.ok;
       healthDetail = `health HTTP ${health.status}`;

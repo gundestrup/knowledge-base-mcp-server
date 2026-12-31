@@ -18,6 +18,7 @@ import type { DoctorReport } from './cli-doctor-types.js';
 const BUG_REPORT_SCHEMA_VERSION = 'kb.doctor.bug_report.v1';
 const DEFAULT_LOG_LIMIT = 50;
 const COMMAND_STDERR_TAIL_BYTES = 16 * 1024;
+const COMMAND_STDERR_OVERLAP_BYTES = 64 * 1024;
 const PRIVATE_DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 
@@ -71,17 +72,24 @@ export async function createDoctorBugReportBundle(
   }
 
   const written: WrittenFile[] = [];
-  const writeJson = async (name: string, value: unknown): Promise<void> => {
+  const writeJson = async (
+    name: string,
+    value: unknown,
+    extraRedaction?: RedactionSummary,
+  ): Promise<void> => {
     const redacted = redactJsonValue(value);
+    const summary = extraRedaction === undefined
+      ? redacted.redaction
+      : combineRedactionSummaries(true, redacted.redaction, extraRedaction);
     await writePrivateUtf8File(
       bundleDir,
       name,
       `${JSON.stringify(redacted.value, null, 2)}\n`,
     );
-    written.push({ name, redaction: redacted.redaction });
+    written.push({ name, redaction: summary });
   };
   const writeText = async (name: string, text: string): Promise<void> => {
-    const redacted = redactSecrets(text);
+    const redacted = redactBugReportText(text);
     await writePrivateUtf8File(bundleDir, name, redacted.text);
     written.push({ name, redaction: redacted.summary });
   };
@@ -104,7 +112,8 @@ export async function createDoctorBugReportBundle(
   await writeJson('runtime.json', buildRuntimeSummary(options.env ?? process.env));
 
   if (options.command !== undefined) {
-    await writeJson('command.json', await runSupportCommand(options.command));
+    const commandResult = await runSupportCommand(options.command);
+    await writeJson('command.json', commandResult.result, commandResult.stderrRedaction);
   }
 
   const manifestRedaction = combineRedactionSummaries(
@@ -147,13 +156,121 @@ function isPosixPermissionsSupported(): boolean {
   return process.platform !== 'win32';
 }
 
-function redactJsonValue(value: unknown): { value: unknown; redaction: RedactionSummary } {
+const SENSITIVE_JSON_KEY_RE =
+  /(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|password|passwd|secret|cookie|authorization|auth[_-]?header|credentials?|(?:access|auth|refresh|session)[_-]?token|token[_-]?value|(?:^|[_-])jwt(?:$|[_-])|(?:^|[_-])(?:token|auth|pass|pwd)$)/i;
+
+function isSensitiveJsonKey(key: string): boolean {
+  const normalized = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  return SENSITIVE_JSON_KEY_RE.test(key) || SENSITIVE_JSON_KEY_RE.test(normalized);
+}
+
+function isSensitiveUrlParam(name: string): boolean {
+  return /(?:api[_-]?key|key|token|secret|pass(?:word|wd)?|pwd|auth(?:orization)?|sig(?:nature)?|cred(?:ential)?s?|cookie|session|jwt|bearer|x[-_]amz[-_])/i
+    .test(name);
+}
+
+function redactUrlParams(raw: string): { text: string; count: number } {
+  let count = 0;
+  const text = raw.replace(/([?&;#]|^)([^=&;#?]+)=([^&;#?\s]*)/g, (match, sep: string, key: string, value: string) => {
+    if (value === '' || value === REDACTION_PLACEHOLDER) return match;
+    if (!isSensitiveUrlParam(key)) return match;
+    count++;
+    return `${sep}${key}=${REDACTION_PLACEHOLDER}`;
+  });
+  return { text, count };
+}
+
+function redactBugReportUrls(input: string): { text: string; count: number } {
+  let count = 0;
+  const text = input.replace(
+    /\b([a-z][a-z0-9+.-]{0,30}:\/\/)([^\s"'<>]+)/gi,
+    (_match, scheme: string, rest: string) => {
+      // Split off trailing sentence/wrapper punctuation so it is preserved.
+      const trailingMatch = /[),.;\]]+$/.exec(rest);
+      const trailing = trailingMatch ? trailingMatch[0] : '';
+      let body = trailing ? rest.slice(0, -trailing.length) : rest;
+
+      // Redact username-only userinfo (`https://token@host/v1`) as well as user:pass@.
+      const slashIdx = body.search(/[/?#]/);
+      const authority = slashIdx === -1 ? body : body.slice(0, slashIdx);
+      const tail = slashIdx === -1 ? '' : body.slice(slashIdx);
+      const atIdx = authority.lastIndexOf('@');
+      if (atIdx !== -1) {
+        const userinfo = authority.slice(0, atIdx);
+        const host = authority.slice(atIdx + 1);
+        if (userinfo !== '' && userinfo !== REDACTION_PLACEHOLDER) {
+          count++;
+          body = `${REDACTION_PLACEHOLDER}@${host}${tail}`;
+        }
+      }
+
+      // Redact sensitive matrix/query/fragment parameters (`;jsessionid=...?key=...#sig=...`).
+      const qOrH = body.search(/[?;#]/);
+      if (qOrH !== -1) {
+        const prefix = body.slice(0, qOrH);
+        const sep = body[qOrH];
+        const qhRest = body.slice(qOrH + 1);
+        const hashIdx = sep === '?' ? qhRest.indexOf('#') : -1;
+        if (hashIdx !== -1) {
+          const q = redactUrlParams(qhRest.slice(0, hashIdx));
+          const h = redactUrlParams(qhRest.slice(hashIdx + 1));
+          count += q.count + h.count;
+          body = `${prefix}?${q.text}#${h.text}`;
+        } else {
+          const part = redactUrlParams(qhRest);
+          count += part.count;
+          body = `${prefix}${sep}${part.text}`;
+        }
+      }
+      return `${scheme}${body}${trailing}`;
+    },
+  );
+  return { text, count };
+}
+
+function redactBugReportText(input: string): { text: string; summary: RedactionSummary } {
+  const urls = redactBugReportUrls(input);
+  const secrets = redactSecrets(urls.text);
+  const summary = urls.count > 0
+    ? combineRedactionSummaries(true, secrets.summary, {
+        enabled: true,
+        total: urls.count,
+        by_type: { credential_url: urls.count },
+      })
+    : secrets.summary;
+  return { text: secrets.text, summary };
+}
+
+function redactJsonValue(
+  value: unknown,
+  parentSensitive = false,
+): { value: unknown; redaction: RedactionSummary } {
   if (typeof value === 'string') {
-    const redacted = redactSecrets(value);
+    if (parentSensitive) {
+      if (value === '' || value === REDACTION_PLACEHOLDER) {
+        return { value, redaction: emptyRedactionSummary(true) };
+      }
+      return {
+        value: REDACTION_PLACEHOLDER,
+        redaction: { enabled: true, total: 1, by_type: { json_secret: 1 } },
+      };
+    }
+    const redacted = redactBugReportText(value);
     return { value: redacted.text, redaction: redacted.summary };
   }
+  if (typeof value === 'number') {
+    if (parentSensitive) {
+      return {
+        value: REDACTION_PLACEHOLDER,
+        redaction: { enabled: true, total: 1, by_type: { json_secret: 1 } },
+      };
+    }
+    return { value, redaction: emptyRedactionSummary(true) };
+  }
   if (Array.isArray(value)) {
-    const items = value.map((item) => redactJsonValue(item));
+    const items = value.map((item) => redactJsonValue(item, parentSensitive));
     return {
       value: items.map((item) => item.value),
       redaction: combineRedactionSummaries(true, ...items.map((item) => item.redaction)),
@@ -162,9 +279,9 @@ function redactJsonValue(value: unknown): { value: unknown; redaction: Redaction
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     const summaries: RedactionSummary[] = [];
-    for (const [key, child] of Object.entries(value)) {
-      const redacted = redactJsonValue(child);
-      out[key] = redacted.value;
+    for (const [entryKey, child] of Object.entries(value)) {
+      const redacted = redactJsonValue(child, parentSensitive || isSensitiveJsonKey(entryKey));
+      out[entryKey] = redacted.value;
       summaries.push(redacted.redaction);
     }
     return {
@@ -178,18 +295,25 @@ function redactJsonValue(value: unknown): { value: unknown; redaction: Redaction
 async function writeCapturedJson(
   fileName: string,
   run: () => Promise<{ exitCode: number; stdout: string; stderr: string }>,
-  writeJson: (name: string, value: unknown) => Promise<void>,
+  writeJson: (name: string, value: unknown, extraRedaction?: RedactionSummary) => Promise<void>,
 ): Promise<void> {
   const captured = await run();
   const parsed = parseJsonOrNull(captured.stdout);
-  await writeJson(fileName, {
-    command_exit_code: captured.exitCode,
-    payload: parsed,
-    parse_error: parsed === null && captured.stdout.trim() !== ''
-      ? 'command did not emit valid JSON'
-      : null,
-    stderr_tail: tailString(captured.stderr, COMMAND_STDERR_TAIL_BYTES),
-  });
+  // Redact full stderr before tailing so a secret prefix just before the 16 KiB
+  // cut cannot strip the context needed to recognize the trailing secret (#1504).
+  const redactedStderr = redactBugReportText(captured.stderr);
+  await writeJson(
+    fileName,
+    {
+      command_exit_code: captured.exitCode,
+      payload: parsed,
+      parse_error: parsed === null && captured.stdout.trim() !== ''
+        ? 'command did not emit valid JSON'
+        : null,
+      stderr_tail: tailString(redactedStderr.text, COMMAND_STDERR_TAIL_BYTES),
+    },
+    redactedStderr.summary,
+  );
 }
 
 function parseJsonOrNull(text: string): unknown {
@@ -263,15 +387,17 @@ function summarizeEnv(env: NodeJS.ProcessEnv): Array<{ name: string; value: stri
 
 function redactEnvValue(name: string, value: string): string {
   if (isSensitiveEnvName(name)) return REDACTION_PLACEHOLDER;
-  return redactSecrets(value).text;
+  return redactBugReportText(value).text;
 }
 
 function isSensitiveEnvName(name: string): boolean {
-  return /(?:API_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN|REFRESH_?TOKEN|SESSION_?TOKEN|PRIVATE_?KEY|CLIENT_?SECRET|SECRET|PASSWORD|PASSWD|COOKIE|AUTHORIZATION)/i
+  return /(?:API_?KEY|ADMIN_?KEY|ACCESS_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN|REFRESH_?TOKEN|SESSION_?TOKEN|PRIVATE_?KEY|CLIENT_?SECRET|SECRET|PASSWORD|PASSWD|CREDENTIALS?|COOKIE|AUTHORIZATION|AUTH_?HEADER|(?:^|_)(?:TOKEN|AUTH|PASS|JWT)(?:$|_))/i
     .test(name);
 }
 
-async function runSupportCommand(command: string[]): Promise<CommandBundleResult> {
+async function runSupportCommand(
+  command: string[],
+): Promise<{ result: CommandBundleResult; stderrRedaction: RedactionSummary }> {
   if (command.length === 0) {
     throw new Error('bug-report support command is empty');
   }
@@ -281,23 +407,30 @@ async function runSupportCommand(command: string[]): Promise<CommandBundleResult
     const child = spawn(cmd, args, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
     const stderrChunks: Buffer[] = [];
     let stderrBytes = 0;
+    const maxBufferedBytes = COMMAND_STDERR_TAIL_BYTES + COMMAND_STDERR_OVERLAP_BYTES;
     child.stderr.on('data', (chunk: Buffer) => {
       stderrBytes += chunk.length;
       stderrChunks.push(chunk);
-      trimTailBuffers(stderrChunks, COMMAND_STDERR_TAIL_BYTES);
+      trimTailBuffers(stderrChunks, maxBufferedBytes);
     });
     child.on('error', reject);
     child.on('close', (code, signal) => {
-      const rawStderrTail = Buffer.concat(stderrChunks).toString('utf-8');
+      // Keep a bounded overlap window before the 16 KiB tail so secrets that
+      // straddle the cut still carry their prefix when redacted (#1504).
+      const rawStderrWindow = Buffer.concat(stderrChunks).toString('utf-8');
+      const redactedStderr = redactBugReportText(rawStderrWindow);
       resolve({
-        command: redactCommandArguments(command),
-        exit_code: code ?? 1,
-        signal,
-        duration_ms: Math.max(0, Date.now() - started),
-        stdout_bytes: 0,
-        stderr_bytes: stderrBytes,
-        stderr_tail: redactSecrets(rawStderrTail).text,
-        stderr_truncated: stderrBytes > COMMAND_STDERR_TAIL_BYTES,
+        result: {
+          command: redactCommandArguments(command),
+          exit_code: code ?? 1,
+          signal,
+          duration_ms: Math.max(0, Date.now() - started),
+          stdout_bytes: 0,
+          stderr_bytes: stderrBytes,
+          stderr_tail: tailString(redactedStderr.text, COMMAND_STDERR_TAIL_BYTES),
+          stderr_truncated: stderrBytes > COMMAND_STDERR_TAIL_BYTES,
+        },
+        stderrRedaction: redactedStderr.summary,
       });
     });
   });
@@ -311,10 +444,18 @@ function redactCommandArguments(command: string[]): string[] {
       return REDACTION_PLACEHOLDER;
     }
 
+    if (arg === '-u' || arg === '--user') {
+      redactNext = true;
+      return arg;
+    }
+    if (/^-u.+/.test(arg) && !arg.startsWith('--')) {
+      return `-u${REDACTION_PLACEHOLDER}`;
+    }
+
     const equalsIndex = arg.indexOf('=');
     if (equalsIndex > 0) {
       const flag = arg.slice(0, equalsIndex);
-      if (isSensitiveCommandValueFlag(flag)) {
+      if (flag === '--user' || isSensitiveCommandValueFlag(flag)) {
         return `${flag}=${REDACTION_PLACEHOLDER}`;
       }
     }
@@ -322,13 +463,13 @@ function redactCommandArguments(command: string[]): string[] {
     if (isSensitiveCommandValueFlag(arg)) {
       redactNext = true;
     }
-    return redactSecrets(arg).text;
+    return redactBugReportText(arg).text;
   });
 }
 
 function isSensitiveCommandValueFlag(arg: string): boolean {
   const flag = arg.replace(/^-+/, '').toLowerCase();
-  return /(?:^|[-_])(?:token|api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|private[-_]?key|client[-_]?secret|secret|password|passwd|cookie|authorization)$/
+  return /(?:^|[-_])(?:token|api[-_]?key|access[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|private[-_]?key|client[-_]?secret|secret|password|passwd|pass|credentials?|auth|auth[-_]?header|cookie|authorization|oauth2?[-_]?bearer|bearer|jwt)$/
     .test(flag);
 }
 

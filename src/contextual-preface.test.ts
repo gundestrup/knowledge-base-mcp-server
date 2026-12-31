@@ -7,6 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { Document } from '@langchain/core/documents';
+import * as crypto from 'crypto';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -47,6 +48,9 @@ beforeEach(async () => {
     KB_LLM_FAKE: process.env.KB_LLM_FAKE,
     KB_LOG_FORMAT: process.env.KB_LOG_FORMAT,
     KB_CONTEXTUAL_MAX_TOKENS: process.env.KB_CONTEXTUAL_MAX_TOKENS,
+    KB_CONTEXTUAL_CONCURRENCY: process.env.KB_CONTEXTUAL_CONCURRENCY,
+    KB_PROVIDER_BREAKER: process.env.KB_PROVIDER_BREAKER,
+    KB_OPENROUTER_API_KEY: process.env.KB_OPENROUTER_API_KEY,
     KB_ASK_REDACT_OUTBOUND: process.env.KB_ASK_REDACT_OUTBOUND,
   };
   // Set BEFORE the dynamic import so config/paths.ts reads the right
@@ -696,6 +700,39 @@ describe('resolveContextualPrefaces — LLM call + sidecar', () => {
         classifyLlmError(new PrefaceRejectionError('totally unrelated text', 'llm_refusal')),
       ).toBe('llm_refusal');
     });
+
+    it('three HTTP 200 preface refusals do not open the shared provider circuit breaker (#1509)', async () => {
+      FETCH_MOCK.mockImplementation(async () => llmResponse('I cannot help with that request'));
+      const { resolveContextualPrefaces } = await loadModule();
+      const { callChatCompletion } = await import('./llm-client.js');
+      const { providerBreakerRegistry } = await import('./provider-breaker.js');
+
+      const result = await resolveContextualPrefaces({
+        source: path.join(tempDir, 'note.md'),
+        knowledgeBaseName: 'alpha',
+        documentHash: 'h',
+        documentBody: 'b',
+        chunks: ['c1', 'c2', 'c3'],
+      });
+
+      expect(result).toEqual([null, null, null]);
+      expect(providerBreakerRegistry.snapshot()).toEqual([
+        expect.objectContaining({
+          state: 'closed',
+          consecutive_failures: 0,
+          opened_total: 0,
+        }),
+      ]);
+
+      FETCH_MOCK.mockImplementationOnce(async () => llmResponse('healthy answer'));
+      await expect(
+        callChatCompletion({
+          endpoint: 'http://127.0.0.1:0/v1/chat/completions',
+          messages: [{ role: 'user', content: 'ask' }],
+          retry: false,
+        }),
+      ).resolves.toMatchObject({ content: 'healthy answer' });
+    });
   });
 
   it('produces different sidecar entries for two chunks with identical text — preface metadata is per-chunk', async () => {
@@ -1034,5 +1071,379 @@ describe('resolveContextualPrefaces — outbound redaction (issue #1348)', () =>
     };
     const payload = body.messages?.map((m) => m.content).join('\n') ?? '';
     expect(payload).toContain(SECRET);
+  });
+
+  it('drops completed prefaces and skips persisting sidecar when policy blocks mid-flight (#1571)', async () => {
+    setEnv('KB_CONTEXTUAL_CONCURRENCY', '1');
+    const source = path.join(tempDir, 'flip.md');
+    await fsp.writeFile(source, 'chunk zero\n\nchunk one\n', 'utf-8');
+    let callCount = 0;
+    FETCH_MOCK.mockImplementation(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        await fsp.writeFile(source, '---\nkb_policy:\n  no_llm_context: true\n---\nchunk zero\n\nchunk one\n', 'utf-8');
+      }
+      return llmResponse(`Context for chunk ${callCount - 1}.`);
+    });
+    const mod = await loadModule();
+    const resolved = await mod.resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-hash-flip',
+      documentBody: 'chunk zero\n\nchunk one\n',
+      chunks: ['chunk zero', 'chunk one'],
+    });
+
+    expect(resolved).toEqual([null, null]);
+    expect(callCount).toBe(1);
+    const sidecarPath = mod.sidecarPathFor(source, 'alpha');
+    await expect(fsp.stat(sidecarPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('reuses compacted sparse sidecar entries keyed by chunk_index (#1571)', async () => {
+    const source = path.join(tempDir, 'sparse.md');
+    await fsp.writeFile(source, 'chunk zero\n\nchunk one\n', 'utf-8');
+    const mod = await loadModule();
+    const sidecarPath = mod.sidecarPathFor(source, 'alpha');
+    const hash1 = crypto.createHash('sha256').update('chunk one').digest('hex');
+    await fsp.mkdir(path.dirname(sidecarPath), { recursive: true });
+    await fsp.writeFile(sidecarPath, JSON.stringify({
+      schema_version: 'contextual-preface.sidecar.v1',
+      source,
+      knowledge_base: 'alpha',
+      document_hash: 'doc-hash-sparse',
+      generator: mod.GENERATOR_VERSION,
+      model: 'mock-llm',
+      chunk_size: 1000,
+      chunk_overlap: 200,
+      // Chunk 0 omitted (e.g. compacted after a partial run), leaving chunk 1 at array slot 0.
+      chunks: [{ chunk_index: 1, chunk_hash: hash1, preface: 'cached ctx 1' }],
+    }), 'utf-8');
+    FETCH_MOCK.mockImplementation(async () => llmResponse('fresh ctx 0'));
+
+    const resolved = await mod.resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-hash-sparse',
+      documentBody: 'chunk zero\n\nchunk one\n',
+      chunks: ['chunk zero', 'chunk one'],
+    });
+
+    expect(resolved).toEqual(['fresh ctx 0', 'cached ctx 1']);
+    expect(FETCH_MOCK).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles JSON null sidecars without crashing and filters colliding slug dirs by knowledge_base (#1608)', async () => {
+    const mod = await loadModule();
+    const spaceSource = path.join(tempDir, 'a b', 's.md');
+    const underSource = path.join(tempDir, 'a_b', 'u.md');
+    await fsp.mkdir(path.dirname(spaceSource), { recursive: true });
+    await fsp.mkdir(path.dirname(underSource), { recursive: true });
+    await fsp.writeFile(spaceSource, 'space doc\n', 'utf-8');
+    await fsp.writeFile(underSource, 'under doc\n', 'utf-8');
+    const dir = mod.sidecarDirFor('a_b');
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, 'null.json'), 'null', 'utf-8');
+    await fsp.writeFile(path.join(dir, 'space.json'), JSON.stringify({
+      schema_version: 'contextual-preface.sidecar.v1',
+      source: spaceSource,
+      knowledge_base: 'a b',
+      document_hash: 'h-space',
+      generator: mod.GENERATOR_VERSION,
+      model: 'space-model',
+      chunk_size: 1000,
+      chunk_overlap: 200,
+      chunks: [{ chunk_index: 0, chunk_hash: 'c1', preface: 'space ctx' }],
+    }), 'utf-8');
+    await fsp.writeFile(path.join(dir, 'under.json'), JSON.stringify({
+      schema_version: 'contextual-preface.sidecar.v1',
+      source: underSource,
+      knowledge_base: 'a_b',
+      document_hash: 'h-under',
+      generator: mod.GENERATOR_VERSION,
+      model: 'under-model',
+      chunk_size: 1000,
+      chunk_overlap: 200,
+      chunks: [{ chunk_index: 0, chunk_hash: 'c2', preface: 'under ctx' }],
+    }), 'utf-8');
+
+    const stats = await mod.aggregateContextualSidecarStats('a_b');
+    expect(stats.sidecar_count).toBe(2); // under.json + corrupt null.json (not space.json)
+    expect(stats.covered_chunks).toBe(1);
+    expect(stats.model).toBe('under-model');
+
+    const statuses = await mod.readContextualSidecarStatuses(['a_b']);
+    expect(statuses.map((s) => s.knowledgeBase)).toEqual(['a_b']);
+  });
+});
+
+describe('resolveContextualPrefaces — reliability and slot scheduling', () => {
+  it('skips rewriting the sidecar on 100% cache hit', async () => {
+    FETCH_MOCK.mockImplementation(async () => llmResponse('cached ctx'));
+    const mod = await loadModule();
+    const source = path.join(tempDir, 'cache-hit.md');
+    await fsp.writeFile(source, 'chunk zero\n\nchunk one\n', 'utf-8');
+    const args = {
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-hash-clean',
+      documentBody: 'chunk zero\n\nchunk one\n',
+      chunks: ['chunk zero', 'chunk one'],
+    };
+
+    expect(await mod.resolveContextualPrefaces(args)).toEqual(['cached ctx', 'cached ctx']);
+    const sidecarPath = mod.sidecarPathFor(source, 'alpha');
+    const oldTime = new Date('2025-01-01T00:00:00.000Z');
+    await fsp.utimes(sidecarPath, oldTime, oldTime);
+    const before = await fsp.stat(sidecarPath);
+
+    FETCH_MOCK.mockClear();
+    expect(await mod.resolveContextualPrefaces(args)).toEqual(['cached ctx', 'cached ctx']);
+    expect(FETCH_MOCK).not.toHaveBeenCalled();
+
+    const after = await fsp.stat(sidecarPath);
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  });
+
+  it('resets the consecutive timeout counter on success', async () => {
+    setEnv('KB_CONTEXTUAL_CONCURRENCY', '1');
+    setEnv('KB_PROVIDER_BREAKER', 'false');
+    // HTTP 400 is non-transient (no retry backoff) while still matching
+    // isTimeoutError via the error message, keeping this test fast and exact:
+    // 4 timeouts, 1 success, 4 timeouts must never hit the consecutive limit of 5.
+    let call = 0;
+    FETCH_MOCK.mockImplementation(async () => {
+      call += 1;
+      if (call === 5) return llmResponse('recovered mid-file');
+      return new Response(
+        JSON.stringify({ error: { message: 'upstream timeout' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    const mod = await loadModule();
+    const source = path.join(tempDir, 'timeouts.md');
+    const chunks = Array.from({ length: 9 }, (_, i) => `chunk ${i}`);
+    await fsp.writeFile(source, chunks.join('\n\n'), 'utf-8');
+
+    const resolved = await mod.resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-timeouts',
+      documentBody: chunks.join('\n\n'),
+      chunks,
+    });
+
+    expect(resolved[4]).toBe('recovered mid-file');
+    // Every single chunk hit fetch (4 + 1 + 4 = 9), proving the breaker never tripped.
+    expect(FETCH_MOCK).toHaveBeenCalledTimes(9);
+  });
+
+  it('resets the consecutive timeout counter on non-timeout error', async () => {
+    setEnv('KB_CONTEXTUAL_CONCURRENCY', '1');
+    setEnv('KB_PROVIDER_BREAKER', 'false');
+    let call = 0;
+    FETCH_MOCK.mockImplementation(async () => {
+      call += 1;
+      const message = call === 5 ? 'bad request payload' : 'upstream timeout';
+      return new Response(
+        JSON.stringify({ error: { message } }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    const mod = await loadModule();
+    const source = path.join(tempDir, 'timeouts-reset-err.md');
+    const chunks = Array.from({ length: 9 }, (_, i) => `chunk ${i}`);
+    await fsp.writeFile(source, chunks.join('\n\n'), 'utf-8');
+
+    await mod.resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-timeouts-err',
+      documentBody: chunks.join('\n\n'),
+      chunks,
+    });
+
+    expect(FETCH_MOCK).toHaveBeenCalledTimes(9);
+  });
+
+  it('classifies ProviderCircuitOpenError as llm_throttled without tripping timeout logic', async () => {
+    const { classifyLlmError } = await loadModule();
+    const { ProviderCircuitOpenError } = await import('./provider-breaker.js');
+    expect(classifyLlmError(new ProviderCircuitOpenError('llm:local:mock', 30_000))).toBe('llm_throttled');
+
+    // End-to-end check: even when the breaker key contains "timeout", open-circuit
+    // rejections must record llm_throttled and never count toward consecutive timeouts.
+    setEnv('KB_CONTEXTUAL_CONCURRENCY', '1');
+    setEnv('KB_PROVIDER_BREAKER', 'true');
+    setEnv('KB_LLM_MODEL', 'timeout-named-model');
+    const { providerBreakerRegistry } = await import('./provider-breaker.js');
+    const endpoint = 'http://127.0.0.1:0/v1/chat/completions';
+    const key = `llm:local:${endpoint}:timeout-named-model`;
+    for (let i = 0; i < 3; i += 1) {
+      await expect(providerBreakerRegistry.run(key, async () => {
+        throw new Error('boom');
+      })).rejects.toThrow('boom');
+    }
+    const mod = await loadModule();
+    const source = path.join(tempDir, 'breaker-open.md');
+    const chunks = Array.from({ length: 6 }, (_, i) => `chunk ${i}`);
+    await fsp.writeFile(source, chunks.join('\n\n'), 'utf-8');
+
+    const resolved = await mod.resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-breaker-open',
+      documentBody: chunks.join('\n\n'),
+      chunks,
+    });
+
+    expect(resolved).toEqual(chunks.map(() => null));
+    const parsed = JSON.parse(await fsp.readFile(mod.sidecarPathFor(source, 'alpha'), 'utf-8'));
+    expect(parsed.chunks.every((c: { error_code: string }) => c.error_code === 'llm_throttled')).toBe(true);
+    expect(FETCH_MOCK).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+    'clamps invalid slot pool size %s to 1 instead of deadlocking or throwing',
+    async (size) => {
+      const { createContextualSlotPool } = await loadModule();
+      const acquire = createContextualSlotPool(size);
+      const lease = await acquire();
+      expect(lease.slotId).toBe(0);
+      lease.release();
+    },
+  );
+
+  it('manages slot-pool concurrency, FIFO handoff, and double-release safely', async () => {
+    const { createContextualSlotPool } = await loadModule();
+    const acquire = createContextualSlotPool(2);
+    const leaseA = await acquire();
+    const leaseB = await acquire();
+    expect([leaseA.slotId, leaseB.slotId]).toEqual([0, 1]);
+
+    let leaseCResolved = false;
+    const leaseCPromise = acquire().then((lease) => {
+      leaseCResolved = true;
+      return lease;
+    });
+    await Promise.resolve();
+    expect(leaseCResolved).toBe(false);
+
+    leaseA.release();
+    leaseA.release(); // idempotent double-release must not duplicate slot 0
+    const leaseC = await leaseCPromise;
+    expect(leaseC.slotId).toBe(0);
+    leaseB.release();
+    leaseC.release();
+
+    const next1 = await acquire();
+    const next2 = await acquire();
+    expect(new Set([next1.slotId, next2.slotId])).toEqual(new Set([0, 1]));
+    next1.release();
+    next2.release();
+  });
+
+  it('pins local loopback pending chunks sequentially onto one acquired slot and releases on error', async () => {
+    setEnv('KB_CONTEXTUAL_CONCURRENCY', '4');
+    setEnv('KB_PROVIDER_BREAKER', 'false');
+    const seenBodies: Array<Record<string, unknown>> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    FETCH_MOCK.mockImplementation(async (_url: unknown, init?: unknown) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      seenBodies.push(JSON.parse(String((init as RequestInit | undefined)?.body)) as Record<string, unknown>);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight -= 1;
+      if (seenBodies.length === 2) {
+        return new Response(
+          JSON.stringify({ error: { message: 'boom' } }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return llmResponse(`ctx ${seenBodies.length}`);
+    });
+    const mod = await loadModule();
+    let released = 0;
+    const acquireContextualSlot = async () => ({
+      slotId: 3,
+      release: () => {
+        released += 1;
+      },
+    });
+    const source = path.join(tempDir, 'slot-pinned.md');
+    await fsp.writeFile(source, 'c0\n\nc1\n\nc2', 'utf-8');
+
+    const resolved = await mod.resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-slot',
+      documentBody: 'c0\n\nc1\n\nc2',
+      chunks: ['c0', 'c1', 'c2'],
+      acquireContextualSlot,
+    });
+
+    expect(resolved).toEqual(['ctx 1', null, 'ctx 3']);
+    expect(maxInFlight).toBe(1);
+    expect(released).toBe(1);
+    for (const body of seenBodies) {
+      expect(body.cache_prompt).toBe(true);
+      expect(body.id_slot).toBe(3);
+    }
+  });
+
+  it('warms pending[0] first before fanning out the rest on remote endpoints without slot pinning', async () => {
+    setEnv('KB_LLM_ENDPOINT', 'https://openrouter.ai/api/v1/chat/completions');
+    setEnv('KB_OPENROUTER_API_KEY', 'sk-or-test');
+    setEnv('KB_CONTEXTUAL_CONCURRENCY', '3');
+    const events: string[] = [];
+    let inFlight = 0;
+    let maxInFlightAfterFirst = 0;
+    let seenFirst = false;
+    let releaseRest!: () => void;
+    const restGate = new Promise<void>((resolve) => {
+      releaseRest = resolve;
+    });
+    FETCH_MOCK.mockImplementation(async (_url: unknown, init?: unknown) => {
+      const body = JSON.parse(String((init as RequestInit | undefined)?.body)) as Record<string, unknown>;
+      expect(body).not.toHaveProperty('cache_prompt');
+      expect(body).not.toHaveProperty('id_slot');
+      if (!seenFirst) {
+        seenFirst = true;
+        events.push('first:start');
+        await new Promise((r) => setTimeout(r, 10));
+        events.push('first:end');
+        return llmResponse('ctx 0');
+      }
+      inFlight += 1;
+      maxInFlightAfterFirst = Math.max(maxInFlightAfterFirst, inFlight);
+      events.push('rest:start');
+      if (inFlight === 2) releaseRest();
+      await restGate;
+      inFlight -= 1;
+      return llmResponse('ctx rest');
+    });
+    const mod = await loadModule();
+    let acquireCalls = 0;
+    const source = path.join(tempDir, 'remote-warm.md');
+    await fsp.writeFile(source, 'c0\n\nc1\n\nc2', 'utf-8');
+
+    const resolved = await mod.resolveContextualPrefaces({
+      source,
+      knowledgeBaseName: 'alpha',
+      documentHash: 'doc-remote',
+      documentBody: 'c0\n\nc1\n\nc2',
+      chunks: ['c0', 'c1', 'c2'],
+      acquireContextualSlot: async () => {
+        acquireCalls += 1;
+        return { slotId: 0, release: () => {} };
+      },
+    });
+
+    expect(resolved).toEqual(['ctx 0', 'ctx rest', 'ctx rest']);
+    expect(acquireCalls).toBe(0);
+    expect(events.slice(0, 2)).toEqual(['first:start', 'first:end']);
+    expect(maxInFlightAfterFirst).toBe(2);
   });
 });

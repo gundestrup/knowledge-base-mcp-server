@@ -36,10 +36,11 @@ import {
   DEFAULT_MCP_KEEP_ALIVE_TIMEOUT_MS,
   DEFAULT_MCP_MAX_CONNECTIONS,
   DEFAULT_MCP_REQUEST_TIMEOUT_MS,
-  normalizeOrigin,
+  classifyOrigin,
   type AuthBackoffConfig,
   type TransportConfig,
 } from '../transport-config.js';
+import { clampTimeoutMs } from '../config/provider.js';
 import { logger } from '../logger.js';
 import { RemoteTransportLatencyMetrics } from '../metrics-recording.js';
 import {
@@ -152,7 +153,9 @@ export abstract class BaseHttpHost<TTransport extends { close(): Promise<void> }
 
   constructor(options: BaseHttpHostOptions) {
     this.options = options;
-    this.originAllowList = new Set(options.config.allowedOrigins);
+    this.originAllowList = new Set(
+      options.config.allowedOrigins.filter((origin) => !classifyOrigin(origin).malformed),
+    );
     this.hostAllowList = new Set(
       (options.config.allowedHosts ?? []).map((host) => host.toLowerCase()),
     );
@@ -459,8 +462,19 @@ export abstract class BaseHttpHost<TTransport extends { close(): Promise<void> }
     // The raw header is kept for the access log and the CORS echo because
     // browsers compare Access-Control-Allow-Origin against their sent
     // Origin byte-exactly.
-    const normalizedOrigin =
-      originHeader !== null ? normalizeOrigin(originHeader) : null;
+    const classifiedOrigin =
+      originHeader !== null ? classifyOrigin(originHeader) : null;
+    // Incoming browser Origin headers must already be in exact RFC 6454 origin
+    // serialization (no userinfo, path, query, fragment, default port, or
+    // trailing slash) and must not be malformed (e.g. literal "null", #1607).
+    // Echo the normalized origin rather than the raw header.
+    const canonicalRequestOrigin =
+      originHeader !== null &&
+      classifiedOrigin !== null &&
+      !classifiedOrigin.malformed &&
+      classifiedOrigin.normalized === originHeader.toLowerCase()
+        ? classifiedOrigin.normalized
+        : null;
     const authPresent = Boolean(req.headers.authorization);
     const clientAddress = this.clientAddress(req);
 
@@ -486,7 +500,7 @@ export abstract class BaseHttpHost<TTransport extends { close(): Promise<void> }
 
     // 1. CORS preflight short-circuits before auth.
     if (method === 'OPTIONS') {
-      const status = this.handlePreflight(res, originHeader, normalizedOrigin);
+      const status = this.handlePreflight(res, canonicalRequestOrigin);
       if (status === 403) this.originDenials += 1;
       finalize(status);
       return;
@@ -499,9 +513,12 @@ export abstract class BaseHttpHost<TTransport extends { close(): Promise<void> }
     }
 
     // 3. Origin allow-list. Missing Origin is treated as a non-browser
-    //    caller and accepted; if Origin is present it must be in the
-    //    allow-list (after normalization).
-    if (normalizedOrigin !== null && !this.originAllowList.has(normalizedOrigin)) {
+    //    caller and accepted; if Origin is present it must match canonical
+    //    origin serialization and be in the allow-list.
+    if (
+      originHeader !== null &&
+      (canonicalRequestOrigin === null || !this.originAllowList.has(canonicalRequestOrigin))
+    ) {
       this.originDenials += 1;
       respond(res, 403, 'Origin not allowed');
       finalize(403);
@@ -554,8 +571,8 @@ export abstract class BaseHttpHost<TTransport extends { close(): Promise<void> }
     }
 
     // 6. Apply CORS response headers for accepted cross-origin calls.
-    if (originHeader !== null) {
-      this.setCorsResponseHeaders(res, originHeader);
+    if (canonicalRequestOrigin !== null) {
+      this.setCorsResponseHeaders(res, canonicalRequestOrigin);
     }
 
     // 7. Shared operator routes. Kept behind the same auth/origin gates as
@@ -585,18 +602,14 @@ export abstract class BaseHttpHost<TTransport extends { close(): Promise<void> }
 
   private handlePreflight(
     res: http.ServerResponse,
-    originHeader: string | null,
-    normalizedOrigin: string | null,
+    canonicalRequestOrigin: string | null,
   ): number {
-    // originHeader and normalizedOrigin are null together (see dispatch);
-    // this guard short-circuits both cases — including a preflight with no
-    // Origin header, which gets a 403.
-    if (originHeader === null || normalizedOrigin === null ||
-        !this.originAllowList.has(normalizedOrigin)) {
+    // Reject missing or non-canonical Origin headers as well as unlisted ones.
+    if (canonicalRequestOrigin === null || !this.originAllowList.has(canonicalRequestOrigin)) {
       respond(res, 403, 'Origin not allowed');
       return 403;
     }
-    this.setCorsResponseHeaders(res, originHeader);
+    this.setCorsResponseHeaders(res, canonicalRequestOrigin);
     res.setHeader('Access-Control-Allow-Methods', this.corsAllowedMethods());
     res.setHeader('Access-Control-Allow-Headers', this.corsAllowedHeaders());
     res.setHeader('Access-Control-Max-Age', '600');
@@ -688,8 +701,10 @@ export abstract class BaseHttpHost<TTransport extends { close(): Promise<void> }
     // slot is released as soon as the race settles (the probe keeps running in
     // the background, still bounded by KB_EMBED_TIMEOUT_MS).
     const timeoutMs =
-      this.options.readinessTimeoutMs !== undefined && this.options.readinessTimeoutMs > 0
-        ? this.options.readinessTimeoutMs
+      this.options.readinessTimeoutMs !== undefined &&
+      Number.isFinite(this.options.readinessTimeoutMs) &&
+      this.options.readinessTimeoutMs > 0
+        ? clampTimeoutMs(this.options.readinessTimeoutMs, DEFAULT_READINESS_PROBE_TIMEOUT_MS)
         : DEFAULT_READINESS_PROBE_TIMEOUT_MS;
 
     this.inFlight += 1;

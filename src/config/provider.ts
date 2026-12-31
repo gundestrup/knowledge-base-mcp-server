@@ -1,5 +1,10 @@
 // Embedding provider configuration.
 //
+import {
+  parseBooleanAllowlist,
+  YES_NO_BOOL_FALSY,
+  YES_NO_BOOL_TRUTHY,
+} from './boolean.js';
 import { initializeProjectConfig } from './project-config.js';
 
 initializeProjectConfig();
@@ -113,9 +118,11 @@ export const HUGGINGFACE_ENDPOINT_URL = HUGGINGFACE_ENDPOINT_URL_OVERRIDE
 // was built without prefixes (pre-#567) until it can be reindexed — mixing
 // prefixed queries with unprefixed document vectors is worse than neither.
 export function parseEmbeddingTaskPrefixes(raw: string | undefined): boolean {
-  const normalized = (raw ?? '').trim().toLowerCase();
-  if (normalized === '') return true;
-  return !['0', 'false', 'off', 'no'].includes(normalized);
+  return parseBooleanAllowlist(raw, {
+    truthy: YES_NO_BOOL_TRUTHY,
+    falsy: YES_NO_BOOL_FALSY,
+    defaultValue: true,
+  });
 }
 
 export const KB_EMBEDDING_TASK_PREFIXES: boolean =
@@ -132,6 +139,16 @@ export const KB_EMBEDDING_TASK_PREFIXES: boolean =
 const DEFAULT_KB_EMBED_TIMEOUT_MS = 120_000;
 // Node's setTimeout uses a signed 32-bit integer; delays above 2^31-1 overflow to 1ms (#889).
 export const MAX_SETTIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Clamp a timeout delay (ms) into `[0, MAX_SETTIMEOUT_MS]`, falling back to
+ * `fallback` when undefined or non-finite. Shared across timeout sites so
+ * Node's signed 32-bit `setTimeout` ceiling is enforced in one place.
+ */
+export function clampTimeoutMs(timeoutMs: number | undefined, fallback: number): number {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) return fallback;
+  return Math.min(MAX_SETTIMEOUT_MS, Math.max(0, Math.floor(timeoutMs)));
+}
 
 /**
  * @internal exported only for config tests. Parses `KB_EMBED_TIMEOUT_MS`.
@@ -175,7 +192,7 @@ export function parseKbReadyTimeoutMs(raw: string | undefined): number {
 export const KB_READY_TIMEOUT_MS: number = parseKbReadyTimeoutMs(process.env.KB_READY_TIMEOUT_MS);
 
 // Ollama configuration
-export const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+export const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL?.trim() || 'http://localhost:11434';
 export const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'dengcao/Qwen3-Embedding-0.6B:Q8_0';
 
 // OpenAI configuration

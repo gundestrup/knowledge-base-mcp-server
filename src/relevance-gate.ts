@@ -3,6 +3,7 @@ import type { Document } from '@langchain/core/documents';
 import { emitCanonicalLog, type CanonicalProcess, type CanonicalSearchMode } from './canonical-log.js';
 import { resolveRelevanceGateConfig, type RelevanceGateConfig } from './config/relevance-gate.js';
 import { applyInjectionGuard } from './injection-guard.js';
+import { updateHashWithLengthPrefixedFields } from './query-cache.js';
 import { chunkIdFromMetadata } from './rrf.js';
 import { computeAutoThreshold } from './search-core.js';
 import {
@@ -474,12 +475,36 @@ function applyA1<T extends RelevanceGateCandidate>(
     }
   }
   if (rows.length > 0 && survivors.length === 0) {
-    const rescue = rows[0];
+    const rescue = selectA1RescueRow(rows, denseDistanceById);
     dropped.push(...stageDrops.filter((drop) => drop.id !== rescue.id));
     return [rescue];
   }
   dropped.push(...stageDrops);
   return survivors;
+}
+
+function selectA1RescueRow<T extends RelevanceGateCandidate>(
+  rows: readonly CandidateRow<T>[],
+  denseDistanceById: ReadonlyMap<string, number> | undefined,
+): CandidateRow<T> {
+  if (denseDistanceById === undefined) return rows[0];
+  let best = rows[0];
+  const initialDistance = denseDistanceById.get(best.id);
+  let bestDistance = initialDistance !== undefined && Number.isFinite(initialDistance)
+    ? initialDistance
+    : Number.POSITIVE_INFINITY;
+  for (let idx = 1; idx < rows.length; idx += 1) {
+    const row = rows[idx];
+    const d = denseDistanceById.get(row.id);
+    const candidateDistance = d !== undefined && Number.isFinite(d)
+      ? d
+      : Number.POSITIVE_INFINITY;
+    if (candidateDistance < bestDistance) {
+      best = row;
+      bestDistance = candidateDistance;
+    }
+  }
+  return best;
 }
 
 function applyA2<T extends RelevanceGateCandidate>(
@@ -507,10 +532,29 @@ function applyA2<T extends RelevanceGateCandidate>(
           : row.originalIndex
         : denseDistanceById.get(row.id)!,
   }));
-  scored.sort((a, b) => a.score - b.score);
-  const decision = computeAutoThreshold(scored.map((entry) => entry.score));
-  const keepIds = new Set(scored.slice(0, Math.max(1, decision.kept)).map((entry) => entry.row.id));
+  const finite: typeof scored = [];
   for (const entry of scored) {
+    if (Number.isFinite(entry.score)) {
+      finite.push(entry);
+    } else {
+      dropped.push({
+        id: entry.row.id,
+        stage: 'A2-distribution-knee',
+        reason: 'non-finite score',
+      });
+    }
+  }
+  finite.sort((a, b) => {
+    if (a.score !== b.score) return a.score < b.score ? -1 : 1;
+    return a.row.originalIndex - b.row.originalIndex;
+  });
+  const decision = computeAutoThreshold(finite.map((entry) => entry.score));
+  const keepIds = new Set(
+    finite.length > 0
+      ? finite.slice(0, Math.max(1, decision.kept)).map((entry) => entry.row.id)
+      : [],
+  );
+  for (const entry of finite) {
     if (!keepIds.has(entry.row.id)) {
       dropped.push({
         id: entry.row.id,
@@ -612,12 +656,27 @@ async function applyStageB<T extends RelevanceGateCandidate>(input: {
   const hasLexicalHit = input.lexicalHitIds.size > 0;
   if (result.overall === 'no-relevant-context') {
     if (input.config.emptyVerdictEnabled && !hasLexicalHit) {
-      for (const row of input.rows) {
+      for (const row of judgedRows) {
         input.dropped.push({
           id: row.id,
           stage: 'B-empty-verdict',
           reason: 'judge found no relevant context',
         });
+      }
+      if (overflowRows.length > 0) {
+        return {
+          survivors: overflowRows,
+          judge: {
+            status: 'succeeded',
+            model: result.model,
+            reason: 'empty verdict applied to judged subset; unjudged overflow kept',
+          },
+          state: 'injected',
+          lowConfidence: true,
+          degraded: false,
+          judgePromptHash: result.promptHash,
+          shuffledOrder: result.shuffledIds,
+        };
       }
       return {
         survivors: [],
@@ -732,31 +791,31 @@ function buildCacheKey<T extends RelevanceGateCandidate>(
   lexicalHitIds: ReadonlySet<string>,
 ): string {
   const hash = createHash('sha256');
-  hash.update(input.query);
-  hash.update('\0');
-  hash.update(input.taskContext ?? '');
-  hash.update('\0');
-  hash.update(JSON.stringify({
-    floor: config.scoreFloor,
-    limit: config.judgeInputLimit,
-    endpoint: config.judgeEndpoint ?? '',
-    model: config.judgeModel ?? '',
-    empty: config.emptyVerdictEnabled,
-  }));
+  updateHashWithLengthPrefixedFields(hash, [
+    input.query,
+    input.taskContext ?? '',
+    JSON.stringify({
+      floor: config.scoreFloor,
+      limit: config.judgeInputLimit,
+      endpoint: config.judgeEndpoint ?? '',
+      model: config.judgeModel ?? '',
+      empty: config.emptyVerdictEnabled,
+      minTaskContextTokens: config.minTaskContextTokens,
+    }),
+  ]);
   for (const lexicalId of Array.from(lexicalHitIds).sort((a, b) => a.localeCompare(b))) {
-    hash.update('\0lexical:');
-    hash.update(lexicalId);
+    updateHashWithLengthPrefixedFields(hash, ['lexical', lexicalId]);
   }
   for (const candidate of input.candidates) {
     const id = chunkIdFromMetadata(candidate.metadata as Record<string, unknown>);
-    hash.update('\0');
-    hash.update(id);
-    hash.update('\0');
-    hash.update(String(input.denseDistanceById?.get(id) ?? ''));
-    hash.update('\0');
-    hash.update(candidate.pageContent);
-    hash.update('\0policy_no_llm_context:');
-    hash.update(String(excludesLlmContext(candidate.metadata as Record<string, unknown>)));
+    updateHashWithLengthPrefixedFields(hash, [
+      'candidate',
+      id,
+      String(input.denseDistanceById?.get(id) ?? ''),
+      String(candidate.score ?? ''),
+      candidate.pageContent,
+      String(excludesLlmContext(candidate.metadata as Record<string, unknown>)),
+    ]);
   }
   return hash.digest('hex');
 }

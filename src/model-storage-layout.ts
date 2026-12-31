@@ -17,10 +17,12 @@ import {
   FAISS_INDEX_PATH,
 } from './config/paths.js';
 import { pathExists, writeFileAtomicDurable } from './file-utils.js';
+import { withWriteLock } from './write-lock.js';
 import { EmbeddingProvider, isValidModelId, parseModelId } from './model-id.js';
 import {
   parseIndexVersionDirName,
   resolveActiveIndexFilePath,
+  resolveIndexVersionDirNameFromLinkTarget,
   resolveIndexVersionRetention,
 } from './faiss-store-layout.js';
 import { backendForIndexType, resolveIndexType, type SearchIndexType } from './config/indexing.js';
@@ -107,8 +109,8 @@ export async function readModelIndexStorage(
   try {
     const st = await fsp.lstat(path.join(dir, 'index'));
     if (st.isSymbolicLink()) {
-      activeVersion = await fsp.readlink(path.join(dir, 'index'));
-      if (parseIndexVersionDirName(activeVersion) === null) activeVersion = null;
+      const rawTarget = await fsp.readlink(path.join(dir, 'index'));
+      activeVersion = resolveIndexVersionDirNameFromLinkTarget(dir, rawTarget);
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
@@ -401,12 +403,14 @@ function isPidLive(pid: number): boolean {
 // Read helpers.
 // ---------------------------------------------------------------------------
 
-/** Read the model name recorded for `modelId`. Returns null when absent. */
+/** Read the model name recorded for `modelId`. Returns null when absent or empty. */
 export async function readStoredModelName(modelId: string): Promise<string | null> {
   try {
-    return (await fsp.readFile(modelNameFilePath(modelId), 'utf-8')).trim();
+    const trimmed = (await fsp.readFile(modelNameFilePath(modelId), 'utf-8')).trim();
+    return trimmed === '' ? null : trimmed;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
     throw err;
   }
 }
@@ -415,7 +419,8 @@ export async function readStoredIndexType(modelId: string): Promise<SearchIndexT
   try {
     return resolveIndexType(await fsp.readFile(indexTypeFilePath(modelId), 'utf-8'));
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'flat';
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'flat';
     throw err;
   }
 }
@@ -438,11 +443,13 @@ export async function isRegisteredModel(modelId: string): Promise<boolean> {
   try {
     const st = await fsp.stat(dir);
     if (!st.isDirectory()) return false;
-  } catch {
-    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw err;
   }
-  // Has model_name.txt?
-  if (!(await pathExists(modelNameFilePath(modelId)))) return false;
+  // Has non-empty model_name.txt?
+  if ((await readStoredModelName(modelId)) === null) return false;
   // No .adding sentinel? (exists → mid-add → not registered)
   return !(await pathExists(addingSentinelPath(modelId)));
 }
@@ -479,22 +486,27 @@ export async function writeActiveModelAtomic(modelId: string): Promise<void> {
  */
 export async function registerFirstModelIfPristine(modelId: string, modelName: string): Promise<boolean> {
   if (!isValidModelId(modelId) || modelName.trim() === '') return false;
+  // Unlocked fast path: avoid acquiring the root write lock (and emitting a
+  // write_lock log event) on every initialized read that checks registration.
   if ((await readActiveRaw()).kind !== 'absent') return false;
-  let entries: string[] = [];
-  try {
-    entries = await fsp.readdir(MODELS_DIR);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  // Any existing model directory (registered or mid-add) means this is not a
-  // first run; leave it to the explicit commands.
-  if (entries.some((e) => isValidModelId(e) && e !== modelId)) return false;
-  if (await isRegisteredModel(modelId)) return false;
-  if (await pathExists(addingSentinelPath(modelId))) return false;
-  await fsp.mkdir(modelDir(modelId), { recursive: true });
-  await writeFileAtomicDurable(modelNameFilePath(modelId), modelName);
-  await writeActiveModelAtomic(modelId);
-  return true;
+  return withWriteLock(FAISS_INDEX_PATH, async () => {
+    if ((await readActiveRaw()).kind !== 'absent') return false;
+    let entries: string[] = [];
+    try {
+      entries = await fsp.readdir(MODELS_DIR);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    // Any existing model directory (registered, mid-add, or partial same-id)
+    // means this is not a first run; leave it to the explicit commands.
+    if (entries.some((e) => isValidModelId(e))) return false;
+    if (await isRegisteredModel(modelId)) return false;
+    if (await pathExists(addingSentinelPath(modelId))) return false;
+    await fsp.mkdir(modelDir(modelId), { recursive: true });
+    await writeFileAtomicDurable(modelNameFilePath(modelId), modelName);
+    await writeActiveModelAtomic(modelId);
+    return true;
+  });
 }
 
 export async function activeFileExists(): Promise<boolean> {

@@ -147,6 +147,29 @@ complete -c kb -n '__fish_seen_subcommand_from completion' -l 'help' -s 'h' -d '
     expect(result.stdout.trim().split('\n')).toContain('json');
   });
 
+  it('keeps bash enum completions working when COMP_WORDBREAKS splits on = (#1611)', () => {
+    const result = spawnSync('bash', ['-c', [
+      'eval "$KB_COMPLETION_SCRIPT"',
+      'COMP_WORDS=(kb alpha --format = j)',
+      'COMP_CWORD=4',
+      "COMP_LINE='kb alpha --format=j'",
+      'COMP_POINT=${#COMP_LINE}',
+      '_kb',
+      'printf "%s\\n" "${COMPREPLY[@]}"',
+    ].join('\n')], {
+      env: {
+        PATH: process.env.PATH ?? '',
+        KB_COMPLETION_SCRIPT: generateCompletionScript('bash', fixtureCommands),
+      },
+      encoding: 'utf-8',
+    });
+
+    if (result.error) throw result.error;
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(result.stdout.trim().split('\n')).toContain('json');
+  });
+
   it('wires live value completions for KBs, embedding models, and LLM profiles', () => {
     const dynamicCommands: CompletionCommand[] = [
       {
@@ -284,6 +307,59 @@ complete -c kb -n '__fish_seen_subcommand_from completion' -l 'help' -s 'h' -d '
     expect(result.stdout).toContain('KB:*');
     expect(result.stdout).not.toContain('LEAKED_FILE_A');
     expect(result.stdout).not.toContain('LEAKED_FILE_B');
+  });
+
+  it('bash dynamic completion handles default COMP_WORDBREAKS splitting on = (#1573)', () => {
+    const dynamicCommands: CompletionCommand[] = [
+      {
+        name: 'search',
+        summary: 'Search',
+        usage: ['kb search [options]'],
+        options: [
+          { flags: ['--kb'], value: '<name>', description: 'Scope to one KB.' },
+        ],
+      },
+    ];
+    const result = spawnSync('bash', ['-c', [
+      'tmpbin="$(mktemp -d)"',
+      'trap \'rm -rf "$tmpbin"\' EXIT',
+      'cat > "$tmpbin/kb" <<\'EOS\'',
+      '#!/usr/bin/env bash',
+      'if [[ "$1" == "list" ]]; then printf "%s\\n" alpha archive beta; fi',
+      'EOS',
+      'chmod +x "$tmpbin/kb"',
+      'export PATH="$tmpbin:$PATH"',
+      'eval "$KB_COMPLETION_SCRIPT"',
+      'COMP_WORDS=(kb search --kb =)',
+      'COMP_CWORD=3',
+      "COMP_LINE='kb search --kb='",
+      'COMP_POINT=${#COMP_LINE}',
+      '_kb',
+      'printf "EQ:%s\\n" "${COMPREPLY[@]}"',
+      'COMPREPLY=()',
+      'COMP_WORDS=(kb search --kb = a)',
+      'COMP_CWORD=4',
+      "COMP_LINE='kb search --kb=a'",
+      'COMP_POINT=${#COMP_LINE}',
+      '_kb',
+      'printf "VAL:%s\\n" "${COMPREPLY[@]}"',
+    ].join('\n')], {
+      env: {
+        PATH: process.env.PATH ?? '',
+        KB_COMPLETION_SCRIPT: generateCompletionScript('bash', dynamicCommands),
+      },
+      encoding: 'utf-8',
+    });
+
+    if (result.error) throw result.error;
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(result.stdout).toContain('EQ:alpha');
+    expect(result.stdout).toContain('EQ:archive');
+    expect(result.stdout).toContain('EQ:beta');
+    expect(result.stdout).toContain('VAL:alpha');
+    expect(result.stdout).toContain('VAL:archive');
+    expect(result.stdout).not.toContain('VAL:beta');
   });
 });
 

@@ -58,8 +58,8 @@ snapshot stays auditable. Refuses to overwrite an existing note.
 
 Targeting:
   --kb=<name>            Target knowledge base. Required.
-  <url>                  The http(s) URL to snapshot. Required (also
-                         accepted as --url=<url>).
+  <url>                  The http(s) URL to snapshot. Required.
+  --url=<url>            Alternative to the positional <url> argument.
   --note=<path>          KB-relative output path; must end in \`.md\`.
                          Defaults to a slug of the page title.
   --title=<text>         Override the note title (default: HTML <title>,
@@ -100,7 +100,7 @@ interface ImportUrlArgs {
 
 function parsePositiveInt(flag: string, raw: string): number {
   const n = Number(raw);
-  if (!Number.isInteger(n) || n <= 0) {
+  if (!Number.isSafeInteger(n) || n <= 0) {
     throw new Error(`invalid ${flag}: ${JSON.stringify(raw)} (expected a positive integer)`);
   }
   return n;
@@ -131,7 +131,7 @@ export function parseImportUrlArgs(rest: string[]): ImportUrlArgs {
     }
     if (raw.startsWith('--max-redirects=')) {
       const n = parseNonNegativeIntFlag(raw.slice('--max-redirects='.length));
-      if (!Number.isInteger(n)) {
+      if (!Number.isSafeInteger(n)) {
         throw new Error(`invalid --max-redirects: ${JSON.stringify(raw)} (expected a non-negative integer)`);
       }
       out.maxRedirects = n;

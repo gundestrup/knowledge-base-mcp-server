@@ -5656,6 +5656,16 @@ describe('progressiveFetchSizes (#229)', () => {
   it('returns [] when ntotal is zero so the caller can short-circuit', () => {
     expect(progressiveFetchSizes(10, 0)).toEqual([]);
   });
+
+  it('returns [] for non-positive, NaN, infinite, or non-integer k or ntotal (#1610)', () => {
+    expect(progressiveFetchSizes(Number.NaN, 10)).toEqual([]);
+    expect(progressiveFetchSizes(0, 10)).toEqual([]);
+    expect(progressiveFetchSizes(-5, 10)).toEqual([]);
+    expect(progressiveFetchSizes(1.5, 10)).toEqual([]);
+    expect(progressiveFetchSizes(Number.POSITIVE_INFINITY, 10)).toEqual([]);
+    expect(progressiveFetchSizes(10, Number.NaN)).toEqual([]);
+    expect(progressiveFetchSizes(10, 1e308)).toEqual([]);
+  });
 });
 
 describe('FaissIndexManager progressive overfetch (#229)', () => {
@@ -6873,7 +6883,7 @@ describe('RFC 024 P4 regression guards', () => {
     jest.resetModules();
   });
 
-  it('preserves skipFreshnessManifestWrite asymmetry between freshnessMismatchRebuild and forceReindex deferrals', async () => {
+  it('skips freshness.json rewrite for both freshnessMismatchRebuild and forceReindex deferrals (#1559)', async () => {
     const tempDir = await makeTempDir('kb-faiss-defer-asym-');
     const kbDir = path.join(tempDir, 'kb');
     const defaultKb = path.join(kbDir, 'default');
@@ -6912,12 +6922,12 @@ describe('RFC 024 P4 regression guards', () => {
     };
     expect(afterMismatchDefer.filter_hash).toBe(sentinelHash);
 
-    // forceReindex deferral leaves skipFreshnessManifestWrite = false.
+    // forceReindex deferral also sets skipFreshnessManifestWrite = true (#1559).
     await manager.updateIndex(undefined, { force: true });
     const afterForceDefer = JSON.parse(await fsp.readFile(freshnessFile, 'utf-8')) as {
       filter_hash: string;
     };
-    expect(afterForceDefer.filter_hash).not.toBe(sentinelHash);
+    expect(afterForceDefer.filter_hash).toBe(sentinelHash);
   });
 
   it('does not overwrite nested global failed summary when delegatedToGlobal throws (#1229)', async () => {
@@ -7042,6 +7052,475 @@ describe('RFC 024 P4 regression guards', () => {
       ]);
       await expect(shouldRetryIngest(defaultKb, 'note.md', { modelId: managerA.modelId }))
         .resolves.toMatchObject({ retry: true, reason: 'no_record' });
+    }
+  });
+
+  it('invalidates cached and persisted metadata sidecar when refreshMetadataSidecar throws (#1496)', async () => {
+    const tempDir = await makeTempDir('kb-faiss-sidecar-refresh-fail-');
+    const kbDir = path.join(tempDir, 'kb');
+    const alphaKb = path.join(kbDir, 'alpha');
+    const betaKb = path.join(kbDir, 'beta');
+    await fsp.mkdir(alphaKb, { recursive: true });
+    await fsp.mkdir(betaKb, { recursive: true });
+    const alphaDoc = path.join(alphaKb, 'a.md');
+    const betaDoc = path.join(betaKb, 'b.md');
+    await fsp.writeFile(alphaDoc, '# Alpha\n\nInitial alpha content.\n');
+    await fsp.writeFile(betaDoc, '# Beta\n\nInitial beta content.\n');
+
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = kbDir;
+    process.env.FAISS_INDEX_PATH = path.join(tempDir, '.faiss');
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
+    process.env.HUGGINGFACE_API_KEY = 'test-key';
+
+    jest.resetModules();
+    const { FaissIndexManager } = await import('./FaissIndexManager.js');
+    const manager = new FaissIndexManager();
+    await manager.initialize();
+    await manager.updateIndex();
+
+    const sidecarPath = path.join(modelDirIn(process.env.FAISS_INDEX_PATH), 'metadata-sidecar.jsonl');
+    const docAlpha = {
+      pageContent: 'alpha text',
+      metadata: {
+        knowledgeBase: 'alpha',
+        source: alphaDoc,
+        relativePath: 'alpha/a.md',
+        extension: '.md',
+      },
+    };
+    const docBeta = {
+      pageContent: 'beta text',
+      metadata: {
+        knowledgeBase: 'beta',
+        source: path.join(betaKb, 'b.md'),
+        relativePath: 'beta/b.md',
+        extension: '.md',
+      },
+    };
+    // Seed a valid sidecar & cache with low selectivity (1 alpha + 9 gamma, ntotal=10).
+    const gammaDocs = Array.from({ length: 9 }, (_, i) => ({
+      pageContent: `gamma text ${i}`,
+      metadata: {
+        knowledgeBase: 'gamma',
+        source: path.join(kbDir, 'gamma', `g${i}.md`),
+        relativePath: `gamma/g${i}.md`,
+        extension: '.md',
+      },
+    }));
+    const store = loadedFaissStore(manager);
+    store.index = { ntotal: () => 10, getDimension: () => 2 };
+    store.docstore = {
+      _docs: new Map([
+        ['0', docAlpha],
+        ...gammaDocs.map((doc, i) => [String(i + 1), doc] as const),
+      ]),
+    };
+    await (manager as unknown as { refreshMetadataSidecar: () => Promise<void> }).refreshMetadataSidecar();
+    await expect(fsp.stat(sidecarPath)).resolves.toBeDefined();
+    similaritySearchMock.mockResolvedValueOnce([[docAlpha, 0.1]]);
+    const beforeTiming: Record<string, unknown> = {};
+    const beforeResults = await manager.similaritySearch('q', 5, undefined, 'alpha', undefined, beforeTiming);
+    expect(beforeResults).toHaveLength(1);
+    expect(beforeTiming.sidecar_fast_path).toBe('hit');
+
+    // Now swap kb-alpha for kb-beta (same ntotal=10) and fail refreshMetadataSidecar().
+    store.docstore = {
+      _docs: new Map([
+        ['0', docBeta],
+        ...gammaDocs.map((doc, i) => [String(i + 1), doc] as const),
+      ]),
+    };
+    const docstoreEntriesSpy = jest
+      .spyOn(
+        (manager as unknown as { faissIndex: { docstoreEntries: () => Iterable<[string, unknown]> } }).faissIndex,
+        'docstoreEntries',
+      )
+      .mockImplementationOnce(() => {
+        throw new Error('simulated sidecar refresh failure');
+      });
+    await expect(
+      (manager as unknown as { refreshMetadataSidecar: () => Promise<void> }).refreshMetadataSidecar(),
+    ).rejects.toThrow('simulated sidecar refresh failure');
+    docstoreEntriesSpy.mockRestore();
+
+    await expect(fsp.stat(sidecarPath)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    similaritySearchMock.mockResolvedValueOnce([[docBeta, 0.1]]);
+    const afterTiming: Record<string, unknown> = {};
+    const afterResults = await manager.similaritySearch('q', 5, undefined, 'beta', undefined, afterTiming);
+    expect(afterResults).toHaveLength(1);
+    expect(afterTiming.sidecar_fast_path).toBe('missing');
+  });
+
+  it('skips Loop 1 failures during full rebuild so they are not double-quarantined (#1510)', async () => {
+    const tempDir = await makeTempDir('kb-faiss-double-quarantine-');
+    const kbDir = path.join(tempDir, 'kb');
+    const defaultKb = path.join(kbDir, 'default');
+    await fsp.mkdir(defaultKb, { recursive: true });
+    const goodDoc = path.join(defaultKb, 'good.md');
+    const badDoc = path.join(defaultKb, 'bad.md');
+    await fsp.writeFile(goodDoc, '# Good\n\nInitial good content.\n');
+    await fsp.writeFile(badDoc, '# Bad\n\nInitial bad content.\n');
+    const faissDir = path.join(tempDir, '.faiss');
+
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = kbDir;
+    process.env.FAISS_INDEX_PATH = faissDir;
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
+    process.env.HUGGINGFACE_API_KEY = 'test-key';
+    process.env.KB_INGEST_SECRET_SCAN = 'on';
+
+    jest.resetModules();
+    const { FaissIndexManager } = await import('./FaissIndexManager.js');
+    const { listIngestQuarantine } = await import('./ingest-quarantine.js');
+    const manager = new FaissIndexManager();
+    await manager.initialize();
+    await manager.updateIndex();
+
+    // Trigger a full rebuild via modifying good.md while bad.md fails secret scanning in Loop 1.
+    await fsp.writeFile(goodDoc, '# Good\n\nModified good content triggering rebuild.\n');
+    const fakeSecret = ['sk', 'proj', 'ABCDEFGHIJKLMNOPQRSTUVWX1234567890'].join('-');
+    await fsp.writeFile(badDoc, `# Bad\n\napi_key=${fakeSecret}\n`);
+
+    await manager.updateIndex();
+    const summary = manager.getLastIndexUpdateSummary();
+    const badFailures = summary?.failures.filter((f) => f.relative_path === 'bad.md') ?? [];
+    expect(badFailures).toHaveLength(1);
+    expect(summary?.files_skipped).toBe(1);
+    const quarantineEntries = await listIngestQuarantine(defaultKb);
+    expect(quarantineEntries).toEqual([
+      expect.objectContaining({ relative_path: 'bad.md', retry_count: 1 }),
+    ]);
+  });
+
+  it('keeps KB sidecars and metadata-sidecar.jsonl intact when freshnessMismatchRebuild defers (#1510)', async () => {
+    const tempDir = await makeTempDir('kb-faiss-defer-sidecars-');
+    const kbDir = path.join(tempDir, 'kb');
+    const defaultKb = path.join(kbDir, 'default');
+    await fsp.mkdir(defaultKb, { recursive: true });
+    await fsp.writeFile(path.join(defaultKb, 'initial.md'), '# Initial\n\nStable document.\n');
+    const faissDir = path.join(tempDir, '.faiss');
+
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = kbDir;
+    process.env.FAISS_INDEX_PATH = faissDir;
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
+    process.env.HUGGINGFACE_API_KEY = 'test-key';
+
+    jest.resetModules();
+    const { FaissIndexManager } = await import('./FaissIndexManager.js');
+    const manager = new FaissIndexManager();
+    await manager.initialize();
+    await manager.updateIndex();
+
+    const sidecarHashPath = path.join(defaultKb, '.index', 'initial.md');
+    const sidecarChunkPath = path.join(defaultKb, '.index', 'initial.md.chunks.json');
+    const metadataSidecarPath = path.join(modelDirIn(faissDir), 'metadata-sidecar.jsonl');
+    await fsp.writeFile(
+      metadataSidecarPath,
+      `${JSON.stringify({ schema_version: 'kb.metadata-sidecar.v1', model_id: manager.modelId, total_chunks: 0 })}\n`,
+      'utf-8',
+    );
+
+    const freshnessFile = path.join(modelDirIn(faissDir), 'freshness.json');
+    const originalManifest = JSON.parse(await fsp.readFile(freshnessFile, 'utf-8')) as Record<string, unknown>;
+    await fsp.writeFile(
+      freshnessFile,
+      JSON.stringify({ ...originalManifest, filter_hash: '0'.repeat(64) }, null, 2),
+      'utf-8',
+    );
+
+    process.env.KB_REFRESH_QUIESCE_MS = '60000';
+    await fsp.writeFile(path.join(defaultKb, 'fresh.md'), '# Fresh\n\nNot quiescent yet.\n');
+
+    await manager.updateIndex();
+    expect(manager.getLastIndexUpdateSummary()?.status).toBe('success');
+    await expect(fsp.stat(sidecarHashPath)).resolves.toBeDefined();
+    await expect(fsp.stat(sidecarChunkPath)).resolves.toBeDefined();
+    await expect(fsp.stat(metadataSidecarPath)).resolves.toBeDefined();
+  });
+});
+
+describe('FaissIndexManager fallback hash read errors (#1486)', () => {
+  it('records non-ENOENT hash read failures, skips ENOENT, and skips pass-1 failures in the fallback build loop (#1486)', async () => {
+    fromTextsMock.mockClear();
+    const tempDir = await makeTempDir('kb-faiss-fallback-hash-1486-');
+    const kbDir = path.join(tempDir, 'kb');
+    const defaultKb = path.join(kbDir, 'default');
+    await fsp.mkdir(defaultKb, { recursive: true });
+    const ioDoc = path.join(defaultKb, 'io-fail.md');
+    const goneDoc = path.join(defaultKb, 'vanished.md');
+    const pass1FailDoc = path.join(defaultKb, 'pass1-fail.md');
+    // Whitespace-only content produces 0 chunks in pass 1 without failing load,
+    // leaving faissIndex === null so updateIndex enters the fallback build loop.
+    await fsp.writeFile(ioDoc, '   \n', 'utf-8');
+    await fsp.writeFile(goneDoc, '   \n', 'utf-8');
+    await fsp.writeFile(pass1FailDoc, '# Fails in pass 1\n', 'utf-8');
+
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = kbDir;
+    process.env.FAISS_INDEX_PATH = path.join(tempDir, '.faiss');
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
+    process.env.HUGGINGFACE_API_KEY = 'test-key';
+
+    jest.resetModules();
+    const actualFileUtils = jest.requireActual<typeof import('./file-utils.js')>('./file-utils.js');
+    const hashCalls = new Map<string, number>();
+    jest.doMock('./file-utils.js', () => ({
+      ...actualFileUtils,
+      calculateSHA256: jest.fn(async (filePath: string) => {
+        const count = (hashCalls.get(filePath) ?? 0) + 1;
+        hashCalls.set(filePath, count);
+        if (filePath === pass1FailDoc) {
+          throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        }
+        if (count >= 2 && filePath === ioDoc) {
+          throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+        }
+        if (count >= 2 && filePath === goneDoc) {
+          throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+        }
+        return actualFileUtils.calculateSHA256(filePath);
+      }),
+    }));
+
+    try {
+      const { FaissIndexManager } = await import('./FaissIndexManager.js');
+      const { listIngestQuarantine } = await import('./ingest-quarantine.js');
+      const manager = new FaissIndexManager();
+      await manager.initialize();
+      await manager.updateIndex('default');
+
+      expect(hashCalls.get(ioDoc)).toBe(2);
+      expect(hashCalls.get(goneDoc)).toBe(2);
+      expect(hashCalls.get(pass1FailDoc)).toBe(1);
+      expect(fromTextsMock).not.toHaveBeenCalled();
+
+      const summary = manager.getLastIndexUpdateSummary();
+      expect(summary).toMatchObject({
+        status: 'partial',
+        files_scanned: 3,
+        files_skipped: 2,
+        failure_count: 2,
+      });
+      expect(summary?.failures).toEqual(expect.arrayContaining([
+        expect.objectContaining({ relative_path: 'io-fail.md', phase: 'load', code: 'EIO' }),
+        expect.objectContaining({ relative_path: 'pass1-fail.md', phase: 'load', code: 'EACCES' }),
+      ]));
+      const quarantineEntries = await listIngestQuarantine(defaultKb);
+      expect(quarantineEntries).toEqual(expect.arrayContaining([
+        expect.objectContaining({ relative_path: 'io-fail.md' }),
+        expect.objectContaining({ relative_path: 'pass1-fail.md' }),
+      ]));
+      expect(quarantineEntries).toHaveLength(2);
+    } finally {
+      jest.dontMock('./file-utils.js');
+      jest.resetModules();
+    }
+  });
+});
+
+describe('FaissIndexManager empty rebuild failure preservation (#1560)', () => {
+  it('keeps persisted index, sidecars, and freshness.json when freshnessMismatchRebuild or forceReindex fails to load all files (#1560)', async () => {
+    const tempDir = await makeTempDir('kb-faiss-empty-fail-1560-');
+    const kbDir = path.join(tempDir, 'kb');
+    const defaultKb = path.join(kbDir, 'default');
+    await fsp.mkdir(defaultKb, { recursive: true });
+    const docPath = path.join(defaultKb, 'initial.md');
+    await fsp.writeFile(docPath, '# Initial\n\nStable document.\n', 'utf-8');
+    const faissDir = path.join(tempDir, '.faiss');
+
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = kbDir;
+    process.env.FAISS_INDEX_PATH = faissDir;
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
+    process.env.HUGGINGFACE_API_KEY = 'test-key';
+    delete process.env.KB_REFRESH_QUIESCE_MS;
+
+    let failReads = false;
+    jest.resetModules();
+    const actualFileUtils = jest.requireActual<typeof import('./file-utils.js')>('./file-utils.js');
+    jest.doMock('./file-utils.js', () => ({
+      ...actualFileUtils,
+      calculateSHA256: jest.fn(async (filePath: string) => {
+        if (failReads && filePath === docPath) {
+          throw Object.assign(new Error(`EACCES: permission denied, open '${filePath}'`), { code: 'EACCES' });
+        }
+        return actualFileUtils.calculateSHA256(filePath);
+      }),
+    }));
+
+    try {
+      const { FaissIndexManager } = await import('./FaissIndexManager.js');
+      const manager = new FaissIndexManager();
+      await manager.initialize();
+      await manager.updateIndex();
+
+      const sidecarHashPath = path.join(defaultKb, '.index', 'initial.md');
+      const sidecarChunkPath = path.join(defaultKb, '.index', 'initial.md.chunks.json');
+      const metadataSidecarPath = path.join(modelDirIn(faissDir), 'metadata-sidecar.jsonl');
+      const freshnessFile = path.join(modelDirIn(faissDir), 'freshness.json');
+      const originalManifest = JSON.parse(await fsp.readFile(freshnessFile, 'utf-8')) as Record<string, unknown>;
+      const oldRoot = '/other/root';
+      await fsp.writeFile(
+        freshnessFile,
+        JSON.stringify({ ...originalManifest, kb_root: oldRoot }, null, 2),
+        'utf-8',
+      );
+      await fsp.writeFile(
+        metadataSidecarPath,
+        `${JSON.stringify({ schema_version: 'kb.metadata-sidecar.v1', model_id: manager.modelId, total_chunks: 1 })}\n`,
+        'utf-8',
+      );
+
+      failReads = true;
+      await manager.updateIndex();
+      expect(manager.getLastIndexUpdateSummary()).toMatchObject({
+        status: 'partial',
+        failure_count: 1,
+      });
+      await expect(fsp.lstat(path.join(modelDirIn(faissDir), 'index'))).resolves.toBeDefined();
+      await expect(fsp.stat(sidecarHashPath)).resolves.toBeDefined();
+      await expect(fsp.stat(sidecarChunkPath)).resolves.toBeDefined();
+      await expect(fsp.stat(metadataSidecarPath)).resolves.toBeDefined();
+      expect(JSON.parse(await fsp.readFile(freshnessFile, 'utf-8')).kb_root).toBe(oldRoot);
+      expect(manager.hasLoadedIndex).toBe(true);
+
+      await manager.updateIndex(undefined, { force: true });
+      expect(manager.getLastIndexUpdateSummary()).toMatchObject({
+        status: 'partial',
+        failure_count: 1,
+      });
+      await expect(fsp.lstat(path.join(modelDirIn(faissDir), 'index'))).resolves.toBeDefined();
+      await expect(fsp.stat(sidecarHashPath)).resolves.toBeDefined();
+      expect(JSON.parse(await fsp.readFile(freshnessFile, 'utf-8')).kb_root).toBe(oldRoot);
+      expect(manager.hasLoadedIndex).toBe(true);
+    } finally {
+      jest.dontMock('./file-utils.js');
+      jest.resetModules();
+    }
+  });
+});
+
+describe('FaissIndexManager requiresFullRebuild empty handling (#1587)', () => {
+  it('purges the stale persisted index when requiresFullRebuild empties or makes the sole file frontmatter-only', async () => {
+    for (const [label, emptyContent] of [
+      ['emptied', ''],
+      ['frontmatter-only', '---\ntitle: Empty\n---\n'],
+    ] as const) {
+      const tempDir = await makeTempDir(`kb-faiss-full-rebuild-empty-${label}-`);
+      const kbDir = path.join(tempDir, 'kb');
+      const defaultKb = path.join(kbDir, 'default');
+      await fsp.mkdir(defaultKb, { recursive: true });
+      const docPath = path.join(defaultKb, 'note.md');
+      await fsp.writeFile(docPath, '# Secret Banana Fact\n\nSecret banana fact content goes here.\n', 'utf-8');
+      const faissDir = path.join(tempDir, '.faiss');
+
+      process.env.KNOWLEDGE_BASES_ROOT_DIR = kbDir;
+      process.env.FAISS_INDEX_PATH = faissDir;
+      process.env.EMBEDDING_PROVIDER = 'huggingface';
+      process.env.HUGGINGFACE_API_KEY = 'test-key';
+      delete process.env.KB_REFRESH_QUIESCE_MS;
+
+      jest.resetModules();
+      const { FaissIndexManager } = await import('./FaissIndexManager.js');
+      const manager = new FaissIndexManager();
+      await manager.initialize();
+      await manager.updateIndex();
+      expect(manager.hasLoadedIndex).toBe(true);
+      await expect(fsp.lstat(path.join(modelDirIn(faissDir), 'index'))).resolves.toBeDefined();
+
+      // Trigger non-append requiresFullRebuild that yields zero replacement chunks.
+      await fsp.writeFile(docPath, emptyContent, 'utf-8');
+      await manager.updateIndex();
+      expect(manager.getLastIndexUpdateSummary()).toMatchObject({
+        status: 'success',
+        failure_count: 0,
+      });
+      expect(manager.hasLoadedIndex).toBe(false);
+      await expect(fsp.lstat(path.join(modelDirIn(faissDir), 'index'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      // Restarting must not serve stale vectors from disk.
+      const restarted = new FaissIndexManager();
+      await restarted.initialize();
+      expect(restarted.hasLoadedIndex).toBe(false);
+
+      // Subsequent updateIndex stays clean instead of repeating a broken rebuild cycle.
+      await restarted.updateIndex();
+      expect(restarted.getLastIndexUpdateSummary()).toMatchObject({
+        status: 'success',
+        failure_count: 0,
+      });
+      expect(restarted.hasLoadedIndex).toBe(false);
+      await expect(fsp.lstat(path.join(modelDirIn(faissDir), 'index'))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  });
+
+  it('rolls back to the persisted index when requiresFullRebuild yields no replacement documents due to Loop 2 failure', async () => {
+    for (const [label, unlinkOnSecondLoad] of [
+      ['io-error', false],
+      ['unlinked-between-loops', true],
+    ] as const) {
+      const tempDir = await makeTempDir(`kb-faiss-full-rebuild-fail-${label}-`);
+      const kbDir = path.join(tempDir, 'kb');
+      const defaultKb = path.join(kbDir, 'default');
+      await fsp.mkdir(defaultKb, { recursive: true });
+      const docPath = path.join(defaultKb, 'note.md');
+      await fsp.writeFile(docPath, '# Secret Banana Fact\n\nOriginal banana content.\n', 'utf-8');
+      const faissDir = path.join(tempDir, '.faiss');
+
+      process.env.KNOWLEDGE_BASES_ROOT_DIR = kbDir;
+      process.env.FAISS_INDEX_PATH = faissDir;
+      process.env.EMBEDDING_PROVIDER = 'huggingface';
+      process.env.HUGGINGFACE_API_KEY = 'test-key';
+      delete process.env.KB_REFRESH_QUIESCE_MS;
+
+      let failSecondLoad = false;
+      let loadCallsSinceEdit = 0;
+      jest.resetModules();
+      const actualLoaders = jest.requireActual<typeof import('./loaders.js')>('./loaders.js');
+      jest.doMock('./loaders.js', () => ({
+        ...actualLoaders,
+        loadFile: jest.fn(async (filePath: string) => {
+          if (failSecondLoad && filePath === docPath) {
+            loadCallsSinceEdit += 1;
+            if (loadCallsSinceEdit === 2) {
+              if (unlinkOnSecondLoad) {
+                await fsp.unlink(docPath);
+                throw Object.assign(new Error(`ENOENT: no such file or directory, open '${filePath}'`), { code: 'ENOENT' });
+              }
+              throw Object.assign(new Error(`EIO: i/o error, read '${filePath}'`), { code: 'EIO' });
+            }
+          }
+          return actualLoaders.loadFile(filePath);
+        }),
+      }));
+
+      try {
+        const { FaissIndexManager } = await import('./FaissIndexManager.js');
+        const manager = new FaissIndexManager();
+        await manager.initialize();
+        await manager.updateIndex();
+        expect(manager.hasLoadedIndex).toBe(true);
+
+        // Non-append edit forces requiresFullRebuild in Loop 1, then fails in Loop 2.
+        await fsp.writeFile(docPath, '# Replaced Title\n\nCompletely rewritten content.\n', 'utf-8');
+        failSecondLoad = true;
+        await manager.updateIndex();
+
+        expect(manager.getLastIndexUpdateSummary()).toMatchObject({
+          status: 'partial',
+          failure_count: 1,
+          index_mutated: false,
+        });
+        expect(manager.hasLoadedIndex).toBe(true);
+        await expect(fsp.lstat(path.join(modelDirIn(faissDir), 'index'))).resolves.toBeDefined();
+        expect(loadMock).toHaveBeenCalled();
+        // Does not throw INDEX_NOT_INITIALIZED (MockFaissStore.load returns an empty mock store).
+        await expect(manager.similaritySearch('banana', 1, Number.POSITIVE_INFINITY)).resolves.toEqual([]);
+        if (!unlinkOnSecondLoad) {
+          await expect(fsp.stat(path.join(defaultKb, '.index', 'note.md'))).resolves.toBeDefined();
+        }
+      } finally {
+        jest.dontMock('./loaders.js');
+        jest.resetModules();
+      }
     }
   });
 });

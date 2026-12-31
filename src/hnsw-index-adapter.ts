@@ -31,7 +31,14 @@ type HnswlibModule = {
 };
 
 async function importHnswlib(): Promise<HnswlibModule> {
-  return await import('hnswlib-node') as HnswlibModule;
+  const mod = (await import('hnswlib-node')) as unknown as Partial<HnswlibModule> & {
+    default?: HnswlibModule;
+  };
+  const resolved = typeof mod.HierarchicalNSW === 'function' ? (mod as HnswlibModule) : mod.default;
+  if (typeof resolved?.HierarchicalNSW !== 'function') {
+    throw new Error('Could not resolve HierarchicalNSW constructor from hnswlib-node');
+  }
+  return resolved;
 }
 
 function assertVectorShape(vectors: readonly number[][]): number {
@@ -163,7 +170,7 @@ export class HnswIndexAdapter implements SearchIndexAdapter {
     timing?: FaissSearchTimingSink;
     getQueryEmbedding: () => Promise<QueryEmbeddingLookup>;
   }): Promise<ScoredIndexDocument[]> {
-    if (this.documents.length === 0 || options.k <= 0) return [];
+    if (this.documents.length === 0 || !Number.isSafeInteger(options.k) || options.k <= 0) return [];
 
     const embedStartedAt = Date.now();
     const cached = await options.getQueryEmbedding();
@@ -272,6 +279,18 @@ export class HnswIndexAdapter implements SearchIndexAdapter {
     for (const doc of this.documents) {
       const kb = doc.metadata?.knowledgeBase;
       if (typeof kb === 'string') {
+        counts[kb] = (counts[kb] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }
+
+  contextualPrefaceCountsByKnowledgeBase(): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const doc of this.documents) {
+      const kb = doc.metadata?.knowledgeBase;
+      const preface = (doc.metadata as { contextual_preface?: unknown } | undefined)?.contextual_preface;
+      if (typeof kb === 'string' && typeof preface === 'string' && preface.length > 0) {
         counts[kb] = (counts[kb] ?? 0) + 1;
       }
     }

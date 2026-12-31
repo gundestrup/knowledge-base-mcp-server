@@ -377,6 +377,9 @@ function parseLimit(raw: string): number {
     throw new Error(`invalid --limit: --limit=${raw}`);
   }
   const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`invalid --limit: --limit=${raw}`);
+  }
   if (value < 1 || value > MAX_LIMIT) {
     throw new Error(`--limit must be between 1 and ${MAX_LIMIT}`);
   }
@@ -388,6 +391,9 @@ function parseMinMs(raw: string): number {
     throw new Error(`invalid --min-ms: --min-ms=${raw}`);
   }
   const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`invalid --min-ms: --min-ms=${raw}`);
+  }
   if (value < 1) {
     throw new Error('--min-ms must be at least 1');
   }
@@ -574,8 +580,8 @@ function logSummaryRows(summary: LogsAggregate): Record<string, unknown>[] {
 }
 
 function aggregateEvents(events: CanonicalLogRecord[], topN: number): LogsAggregate {
-  const byErrorCode: Record<string, number> = {};
-  const byErrorCategory: Record<string, number> = {};
+  const byErrorCode = Object.create(null) as Record<string, number>;
+  const byErrorCategory = Object.create(null) as Record<string, number>;
   let success = 0;
   let error = 0;
   const latencies: number[] = [];

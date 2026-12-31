@@ -6,7 +6,6 @@ import {
 } from './llm-client.js';
 import { wrapUntrustedContent } from './injection-guard.js';
 import { resolveLlmOutboundRedactionEnabled } from './outbound-redaction.js';
-import { redactSecrets } from './redaction.js';
 import { excludesLlmContext, readLlmContextPolicy } from './sensitivity-policy.js';
 
 export interface RelevanceJudgeCandidate {
@@ -74,6 +73,7 @@ interface RawJudgeResponse {
 }
 
 const STOP_WORDS = new Set([
+  // English
   'about',
   'after',
   'again',
@@ -94,6 +94,66 @@ const STOP_WORDS = new Set([
   'this',
   'with',
   'would',
+  // Russian (3+ chars; shorter Cyrillic terms are already filtered below)
+  'без',
+  'был',
+  'была',
+  'были',
+  'быть',
+  'ваш',
+  'ведь',
+  'все',
+  'всё',
+  'где',
+  'даже',
+  'для',
+  'его',
+  'еще',
+  'ещё',
+  'если',
+  'есть',
+  'здесь',
+  'или',
+  'как',
+  'когда',
+  'кто',
+  'либо',
+  'между',
+  'над',
+  'наш',
+  'нет',
+  'один',
+  'она',
+  'они',
+  'оно',
+  'очень',
+  'перед',
+  'под',
+  'после',
+  'потому',
+  'при',
+  'про',
+  'свой',
+  'себя',
+  'так',
+  'также',
+  'там',
+  'только',
+  'тут',
+  'уже',
+  'хотя',
+  'чем',
+  'что',
+  'чтоб',
+  'чтобы',
+  'эта',
+  'эти',
+  'этих',
+  'это',
+  'этого',
+  'этой',
+  'этом',
+  'этот',
 ]);
 
 export async function judgeRelevance(options: RelevanceJudgeOptions): Promise<RelevanceJudgeResult> {
@@ -101,20 +161,18 @@ export async function judgeRelevance(options: RelevanceJudgeOptions): Promise<Re
   // the shared boundary callback below repeats this check for retries.
   await assertCandidatesLlmContextAllowed(options.candidates);
   const shuffled = deterministicShuffle(options.candidates, options.seed);
-  const messages = redactJudgeMessages(
-    buildJudgeMessages(options.query, options.taskContext, shuffled),
-    // Pass the resolved endpoint so a remote KB_GATE_LLM_ENDPOINT /
-    // KB_LLM_ENDPOINT counts as remote egress without requiring
-    // KB_LLM_PROVIDER=openrouter (#1348).
-    resolveJudgeRedactionEnabled(process.env, options.endpoint),
-  );
+  const rawMessages = buildJudgeMessages(options.query, options.taskContext, shuffled);
+  let sentMessages: readonly LlmChatMessage[] = rawMessages;
   const response = await callChatCompletion({
     endpoint: options.endpoint,
     model: options.model,
     operation: 'gate',
     temperature: 0,
     timeoutMs: options.timeoutMs,
-    messages,
+    messages: rawMessages,
+    onRedacted: (_summary, finalMessages) => {
+      sentMessages = finalMessages;
+    },
     beforeAttempt: async () => {
       await assertCandidatesLlmContextAllowed(options.candidates);
       await options.beforeAttempt?.();
@@ -124,7 +182,7 @@ export async function judgeRelevance(options: RelevanceJudgeOptions): Promise<Re
   return {
     ...normalizeJudgeResponse(response, options.candidates),
     shuffledIds: shuffled.map((candidate) => candidate.id),
-    promptHash: hashPrompt(messages),
+    promptHash: hashPrompt(sentMessages),
   };
 }
 
@@ -163,17 +221,6 @@ export function resolveJudgeRedactionEnabled(
     env,
     endpoint ?? env.KB_GATE_LLM_ENDPOINT ?? env.KB_LLM_ENDPOINT,
   );
-}
-
-function redactJudgeMessages(
-  messages: LlmChatMessage[],
-  enabled: boolean,
-): LlmChatMessage[] {
-  if (!enabled) return messages;
-  return messages.map((message) => ({
-    ...message,
-    content: redactSecrets(message.content).text,
-  }));
 }
 
 export function normalizeJudgeResponse(
@@ -326,11 +373,40 @@ function contentTermsForOverlap(content: string): Set<string> {
   return new Set(tokenize(content));
 }
 
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
+const CJK_CONTENT_CHAR_RE = /[\p{Script=Han}\p{Script=Katakana}]/u;
+// Scripts whose 2-character tokens are mostly function words/particles (plus
+// pure digits/punctuation) require >= 3 chars so they cannot satisfy the
+// unsupported-drop guard. Other scripts (Han, Katakana, Hangul, Greek, Arabic,
+// Hebrew, etc.) keep 2-character terms as meaningful content words.
+const SHORT_TERM_DENY_RE = /^[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Hiragana}\p{N}_/-]+$/u;
+
 function tokenize(input: string): string[] {
-  return input
-    .toLowerCase()
-    .match(/[a-z0-9_/-]{3,}/g)
-    ?.filter((term) => !STOP_WORDS.has(term)) ?? [];
+  const normalized = input.normalize('NFKC').toLowerCase();
+  const matches = normalized.match(/[\p{L}\p{N}_/-]{2,}/gu) ?? [];
+  const terms: string[] = [];
+  for (const term of matches) {
+    if (STOP_WORDS.has(term)) continue;
+    // Require >= 3 chars for Latin, Cyrillic, pure-Hiragana, and numeric/symbol
+    // tokens so short function words (e.g. Russian "не", English "to") and
+    // pure-hiragana particles cannot satisfy the unsupported-drop guard, while
+    // keeping 2-character terms in scripts like Han, Katakana, Hangul, Greek,
+    // Arabic, and Hebrew.
+    if (term.length < 3 && SHORT_TERM_DENY_RE.test(term)) continue;
+    terms.push(term);
+    // Unspaced CJK scripts produce whole-sentence runs; add overlapping bigrams
+    // that contain at least one kanji/katakana character so quoting a real phrase
+    // counts as overlap while pure-hiragana grammar (particles, copulas, endings)
+    // does not weaken the unsupported-drop guard.
+    for (const run of term.match(CJK_RUN_RE) ?? []) {
+      for (let i = 0; i + 1 < run.length; i += 1) {
+        const bigram = run.slice(i, i + 2);
+        if (!CJK_CONTENT_CHAR_RE.test(bigram) || STOP_WORDS.has(bigram)) continue;
+        terms.push(bigram);
+      }
+    }
+  }
+  return terms;
 }
 
 function deterministicShuffle<T>(items: readonly T[], seed: string): T[] {

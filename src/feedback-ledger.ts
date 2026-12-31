@@ -111,7 +111,10 @@ export function summarizeFeedbackEntries(
   entries: readonly FeedbackLedgerEntry[],
   options: { top?: number } = {},
 ): FeedbackSummary {
-  const top = options.top ?? DEFAULT_FEEDBACK_SUMMARY_TOP;
+  const rawTop = options.top ?? DEFAULT_FEEDBACK_SUMMARY_TOP;
+  const top = Number.isFinite(rawTop)
+    ? Math.max(0, Math.floor(rawTop))
+    : DEFAULT_FEEDBACK_SUMMARY_TOP;
   const verdictCounts = emptyVerdictCounts();
   const queries = new Set<string>();
   const groups = new Map<string, number>();
@@ -131,7 +134,7 @@ export function summarizeFeedbackEntries(
     }
     source.verdict_counts[entry.verdict]++;
     if (entry.verdict !== 'relevant'
-      && (source.last_flagged_at === undefined || entry.created_at > source.last_flagged_at)) {
+      && (source.last_flagged_at === undefined || isLaterTimestamp(entry.created_at, source.last_flagged_at))) {
       source.last_flagged_at = entry.created_at;
     }
   }
@@ -227,7 +230,13 @@ export function parseFeedbackJsonl(raw: string): ParsedFeedbackLedger {
 
 export function buildFeedbackEntry(input: FeedbackAddInput): FeedbackLedgerEntry {
   const verdict = input.verdict ?? defaultVerdict(input.relevance);
-  const relevance = input.relevance ?? defaultRelevance(verdict);
+  const relevance = validateRelevance(input.relevance ?? defaultRelevance(verdict));
+  if (verdict === 'relevant' && relevance === 0) {
+    throw new Error('contradictory feedback: verdict "relevant" requires relevance > 0');
+  }
+  if (verdict === 'irrelevant' && relevance > 0) {
+    throw new Error('contradictory feedback: verdict "irrelevant" requires relevance === 0');
+  }
   const groups = uniqueNonEmpty(input.groups ?? []);
   const entry: FeedbackLedgerEntry = {
     schema_version: FEEDBACK_LEDGER_SCHEMA_VERSION,
@@ -237,7 +246,7 @@ export function buildFeedbackEntry(input: FeedbackAddInput): FeedbackLedgerEntry
     query: nonEmpty(input.query, 'query'),
     source: nonEmpty(input.source, 'source'),
     verdict,
-    relevance: validateRelevance(relevance),
+    relevance,
     ...(input.chunkId !== undefined ? { chunk_id: nonEmpty(input.chunkId, 'chunk_id') } : {}),
     ...(input.taskContext !== undefined
       ? { task_context_hash: hashTaskContext(nonEmpty(input.taskContext, 'task_context')) }
@@ -418,6 +427,15 @@ function chooseStrongerJudgment(
   if (incoming.relevance > existing.relevance) return mergeGroups(incoming, existing);
   if (incoming.relevance < existing.relevance) return mergeGroups(existing, incoming);
   return chooseLatestJudgment(existing, incoming);
+}
+
+function isLaterTimestamp(candidate: string, current: string): boolean {
+  const candidateMs = Date.parse(candidate);
+  const currentMs = Date.parse(current);
+  if (Number.isFinite(candidateMs) && Number.isFinite(currentMs)) {
+    return candidateMs > currentMs;
+  }
+  return candidate > current;
 }
 
 function chooseLatestJudgment(

@@ -1,4 +1,10 @@
 import { FAKE_LLM_ENDPOINT, isFakeLlmEnabled } from '../llm-fake-stub.js';
+import {
+  parseBooleanAllowlist,
+  YES_NO_BOOL_FALSY,
+  YES_NO_BOOL_TRUTHY,
+} from './boolean.js';
+import { MAX_SETTIMEOUT_MS } from './provider.js';
 import { initializeProjectConfig } from './project-config.js';
 
 initializeProjectConfig();
@@ -15,7 +21,7 @@ export interface RelevanceGateConfig {
 }
 
 // Node's setTimeout uses a signed 32-bit integer; delays above 2^31-1 overflow to 1ms (#889).
-export const MAX_GATE_LLM_TIMEOUT_MS = 2_147_483_647;
+export const MAX_GATE_LLM_TIMEOUT_MS = MAX_SETTIMEOUT_MS;
 
 export function resolveRelevanceGateConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -39,11 +45,11 @@ export function resolveRelevanceGateConfig(
 }
 
 function parseOnOff(raw: string | undefined, fallback: boolean): boolean {
-  const normalized = raw?.trim().toLowerCase();
-  if (normalized === undefined || normalized === '') return fallback;
-  if (['1', 'true', 'on', 'yes'].includes(normalized)) return true;
-  if (['0', 'false', 'off', 'no'].includes(normalized)) return false;
-  return fallback;
+  return parseBooleanAllowlist(raw, {
+    truthy: YES_NO_BOOL_TRUTHY,
+    falsy: YES_NO_BOOL_FALSY,
+    defaultValue: fallback,
+  });
 }
 
 function parseFinite(raw: string | undefined, fallback: number): number {

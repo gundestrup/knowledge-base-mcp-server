@@ -81,6 +81,17 @@ describe('pairScores', () => {
       [{ queryId: 'b', ndcgAt10: 1 }],
     )).toThrow(/share no query ids/);
   });
+
+  it('throws on duplicate queryId within baseline or current (#1613)', () => {
+    expect(() => pairScores(
+      [{ queryId: 'dup', ndcgAt10: 0.2 }, { queryId: 'dup', ndcgAt10: 0.4 }],
+      [{ queryId: 'dup', ndcgAt10: 0.5 }],
+    )).toThrow(/duplicate queryId "dup" in baseline/);
+    expect(() => pairScores(
+      [{ queryId: 'dup', ndcgAt10: 0.2 }],
+      [{ queryId: 'dup', ndcgAt10: 0.5 }, { queryId: 'dup', ndcgAt10: 0.6 }],
+    )).toThrow(/duplicate queryId "dup" in current/);
+  });
 });
 
 describe('pairedTTest', () => {
@@ -263,6 +274,50 @@ describe('wildClusterBootstrap', () => {
     expect(clustered.wildCluster!.pValue).toBeLessThan(0.05);
     expect(clustered.verdict).toBe('improvement');
   });
+
+  it('treats a constant non-zero delta as deterministic rather than pValue=1', () => {
+    const positive = clusteredSamples([0.5, 0.5, 0.5], 4, 0);
+    const posWild = wildClusterBootstrap(positive, 2000, 7, 0.05);
+    expect(posWild.tStatistic).toBe(Infinity);
+    expect(posWild.pValue).toBe(0);
+    expect(compareSamples(positive, { clusterByDataset: true }).verdict).toBe('improvement');
+
+    const negative = clusteredSamples([-0.5, -0.5, -0.5], 4, 0);
+    const negWild = wildClusterBootstrap(negative, 2000, 7, 0.05);
+    expect(negWild.tStatistic).toBe(-Infinity);
+    expect(negWild.pValue).toBe(0);
+    expect(compareSamples(negative, { clusterByDataset: true }).verdict).toBe('regression');
+
+    const zero = clusteredSamples([0, 0, 0], 4, 0);
+    const zeroWild = wildClusterBootstrap(zero, 2000, 7, 0.05);
+    expect(zeroWild.tStatistic).toBe(0);
+    expect(zeroWild.pValue).toBe(1);
+  });
+
+  it('treats starSe === 0 with non-zero numerator as ±Infinity consistently across IEEE-754 rounding (#1604)', () => {
+    const exact: PairedSample[] = [
+      { queryId: 'a0', baseline: 0, current: 0.3, delta: 0.3, cluster: 'c1' },
+      { queryId: 'a1', baseline: 0, current: 0.3, delta: 0.3, cluster: 'c1' },
+      { queryId: 'b0', baseline: 0, current: 0.5, delta: 0.5, cluster: 'c2' },
+      { queryId: 'b1', baseline: 0, current: 0.5, delta: 0.5, cluster: 'c2' },
+    ];
+    const rounded = 0.4 + (-5) * 0.02;
+    const loop: PairedSample[] = [
+      { queryId: 'a0', baseline: 0, current: rounded, delta: rounded, cluster: 'c1' },
+      { queryId: 'a1', baseline: 0, current: rounded, delta: rounded, cluster: 'c1' },
+      { queryId: 'b0', baseline: 0, current: 0.5, delta: 0.5, cluster: 'c2' },
+      { queryId: 'b1', baseline: 0, current: 0.5, delta: 0.5, cluster: 'c2' },
+    ];
+    const exactRes = compareSamples(exact, { clusterByDataset: true });
+    const loopRes = compareSamples(loop, { clusterByDataset: true });
+    // With 2 balanced clusters, 2 of 4 Rademacher draws yield constant starDeltas
+    // (starSe = 0, |starMean - meanDelta| = 0.1 > 0 -> |t*| = Infinity), so p ≈ 0.5.
+    expect(exactRes.wildCluster!.pValue).toBeGreaterThan(0.45);
+    expect(exactRes.wildCluster!.pValue).toBeLessThan(0.55);
+    expect(loopRes.wildCluster!.pValue).toBe(exactRes.wildCluster!.pValue);
+    expect(exactRes.verdict).toBe('no-significant-change');
+    expect(loopRes.verdict).toBe('no-significant-change');
+  });
 });
 
 describe('adjustPValues — multiple-comparison correction', () => {
@@ -356,6 +411,24 @@ describe('compareFamily', () => {
     const family = compareFamily([clustered], 'bonferroni', 0.05);
     // The cluster-aware p (0.4), not the naive 0.001, drives the verdict.
     expect(family.comparisons[0].adjustedPValue).toBeCloseTo(0.4, 12);
+    expect(family.comparisons[0].correctedVerdict).toBe('no-significant-change');
+  });
+
+  it('matches verdictFromResult when noiseFloor is 0 and noiseFloorPassed is false', () => {
+    const zeroDelta = compareSamples(samplesFromDeltas([0, 0, 0, 0]));
+    expect(zeroDelta.noiseFloor).toBe(0);
+    expect(zeroDelta.noiseFloorPassed).toBe(false);
+    expect(zeroDelta.verdict).toBe('no-significant-change');
+
+    const family = compareFamily([zeroDelta], 'holm', 0.05);
+    expect(family.comparisons[0].correctedVerdict).toBe('no-significant-change');
+  });
+
+  it('requires the CI to exclude zero even when adjustedPValue < alpha (#1613)', () => {
+    const straddles = fakeComparison('straddles-zero', 0.4, 0.01);
+    straddles.bootstrap = { resamples: 1000, meanDelta: 0.4, ciLow: -0.498, ciHigh: 1.298, pLessEqualZero: 0.1 };
+    const family = compareFamily([straddles], 'holm', 0.05);
+    expect(family.comparisons[0].rejectedNull).toBe(true);
     expect(family.comparisons[0].correctedVerdict).toBe('no-significant-change');
   });
 });

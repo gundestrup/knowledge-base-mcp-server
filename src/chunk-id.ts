@@ -28,8 +28,9 @@ export function buildChunkCitation(
   const fragment = buildChunkFragment(metadata);
   if (fragment === null) return null;
 
-  const resourceUri = `${buildResourceUri(identity.knowledgeBase, identity.kbRelativePath)}#${fragment}`;
-  const chunkId = `${identity.knowledgeBase}/${encodeRelativePath(identity.kbRelativePath)}#${fragment}`;
+  const encodedKnowledgeBase = encodeURIComponent(identity.knowledgeBase);
+  const resourceUri = `${buildResourceUri(encodedKnowledgeBase, identity.kbRelativePath)}#${fragment}`;
+  const chunkId = `${encodedKnowledgeBase}/${encodeRelativePath(identity.kbRelativePath)}#${fragment}`;
   const lineRange = getLineRange(metadata);
   const line = lineRange?.from ?? 1;
   const citation: ChunkCitation = {
@@ -64,7 +65,7 @@ export function buildEditorUri(
     return line === undefined ? url : `${url}#L${line}`;
   }
   const suffix = line === undefined ? '' : `:${line}:0`;
-  return `${mode}://file${absolutePath}${suffix}`;
+  return `${mode}://file${encodeAbsolutePathForUri(absolutePath)}${suffix}`;
 }
 
 function resolveChunkIdentity(metadata: Record<string, unknown>): {
@@ -164,6 +165,17 @@ function encodeRelativePath(relativePath: string): string {
     .join('/');
 }
 
+function encodeAbsolutePathForUri(absolutePath: string): string {
+  return absolutePath
+    .split(/([\\/])/)
+    .map((part, index) => {
+      if (part === '/' || part === '\\') return '/';
+      if (index === 0 && /^[A-Za-z]:$/.test(part)) return part;
+      return encodeURIComponent(part);
+    })
+    .join('');
+}
+
 function isPositiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }
@@ -237,10 +249,12 @@ export function parseChunkReference(input: string): ChunkReference {
     throw new Error('reference must not be empty');
   }
 
-  // Form 1 — kb:// resource URI. `parseKnowledgeBaseResourceUri` strips the
-  // fragment itself; it is re-parsed here for the optional line range.
+  // Form 1 — kb:// resource URI. Strip any `#fragment` before strict URI
+  // parsing, then re-parse it here for the optional line range.
   if (/^kb:\/\//i.test(raw)) {
-    const { kbName, relativePath } = parseKnowledgeBaseResourceUri(raw);
+    const hashIndex = raw.indexOf('#');
+    const uriWithoutFragment = hashIndex === -1 ? raw : raw.slice(0, hashIndex);
+    const { kbName, relativePath } = parseKnowledgeBaseResourceUri(uriWithoutFragment);
     const fragment = parseReferenceFragment(raw, 'kb:// URI');
     return {
       raw,

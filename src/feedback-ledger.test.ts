@@ -308,11 +308,53 @@ describe('summarizeFeedbackEntries', () => {
     expect(summary.total_entries).toBe(7);
   });
 
+  it('compares last_flagged_at by parsed instant across timezone offsets and fractional seconds (#1570)', () => {
+    const summary = summarizeFeedbackEntries([
+      { ...row(1, 'q', 'tz.md', { verdict: 'stale' }), created_at: '2026-01-01T12:00:00Z' },
+      { ...row(2, 'q', 'tz.md', { verdict: 'misleading' }), created_at: '2026-01-01T10:30:00-02:00' },
+      { ...row(3, 'q', 'frac.md', { verdict: 'stale' }), created_at: '2026-01-01T12:00:00.500Z' },
+      { ...row(4, 'q', 'frac.md', { verdict: 'misleading' }), created_at: '2026-01-01T12:00:00Z' },
+    ]);
+    const bySource = new Map(summary.top_flagged_sources.map((s) => [s.source, s.last_flagged_at]));
+    expect(bySource.get('tz.md')).toBe('2026-01-01T10:30:00-02:00');
+    expect(bySource.get('frac.md')).toBe('2026-01-01T12:00:00.500Z');
+  });
+
   it('counts by stored verdict, so a relevant row graded 0 still counts as relevant', () => {
-    const summary = summarizeFeedbackEntries([row(1, 'q', 'x.md', { verdict: 'relevant', relevance: 0 })]);
+    const legacyRow = {
+      ...row(1, 'q', 'x.md', { verdict: 'relevant', relevance: 1 }),
+      relevance: 0,
+    };
+    const summary = summarizeFeedbackEntries([legacyRow]);
     expect(summary.relevant_share).toBe(1);
     expect(summary.mean_relevance).toBe(0);
     expect(summary.top_flagged_sources).toEqual([]);
+  });
+
+  it('rejects contradictory verdict and relevance pairs in buildFeedbackEntry (#1611)', () => {
+    expect(() => buildFeedbackEntry({
+      kb: 'ops',
+      query: 'q',
+      source: 'a.md',
+      verdict: 'relevant',
+      relevance: 0,
+    })).toThrow(/contradictory feedback/i);
+    expect(() => buildFeedbackEntry({
+      kb: 'ops',
+      query: 'q',
+      source: 'a.md',
+      verdict: 'irrelevant',
+      relevance: 2,
+    })).toThrow(/contradictory feedback/i);
+  });
+
+  it('returns no flagged sources for negative top instead of slicing from the end (#1515)', () => {
+    const rows = ['a.md', 'b.md', 'c.md'].map((source) =>
+      buildFeedbackEntry({ kb: 'work', query: 'q', source, verdict: 'irrelevant', relevance: 0 }),
+    );
+    expect(summarizeFeedbackEntries(rows, { top: -1 }).top_flagged_sources).toEqual([]);
+    expect(summarizeFeedbackEntries(rows, { top: -100 }).top_flagged_sources).toEqual([]);
+    expect(summarizeFeedbackEntries(rows, { top: Number.NaN }).top_flagged_sources).toHaveLength(3);
   });
 
   it('returns a zero summary with null share and mean for no rows', () => {

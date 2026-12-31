@@ -407,6 +407,21 @@ describe('KB_EXTERNAL_SHELF_ROOTS (#1088)', () => {
     });
   });
 
+  it('does not let an invalid-name external alias shadow a valid alias (#1572)', async () => {
+    await withLayout(async ({ rootDir, allowed }) => {
+      await fsp.symlink(path.join(allowed, 'eng'), path.join(rootDir, 'AAA-alias'), 'dir');
+      await fsp.symlink(path.join(allowed, 'eng'), path.join(rootDir, 'bbb-valid'), 'dir');
+      process.env.KB_EXTERNAL_SHELF_ROOTS = allowed;
+      expect((await listKnowledgeBases(rootDir)).sort()).toEqual(['bbb-valid', 'local']);
+      expect(await listResolvableKnowledgeBases(rootDir)).toContain('bbb-valid');
+      const listing = await listKnowledgeBaseDocuments({ rootDir });
+      expect(listing.documents.map((d) => `${d.kbName}/${d.relativePath}`).sort()).toEqual([
+        'bbb-valid/note.md',
+        'local/a.md',
+      ]);
+    });
+  });
+
   it('ignores broad allowlist entries (/, ancestors of the root) and unreadable ones without throwing', async () => {
     await withLayout(async ({ rootDir, allowed, other }) => {
       await fsp.symlink(path.join(other, 'bad'), path.join(rootDir, 'evil'), 'dir');
@@ -421,6 +436,15 @@ describe('KB_EXTERNAL_SHELF_ROOTS (#1088)', () => {
       await expect(listKnowledgeBases(rootDir)).resolves.toEqual(expect.arrayContaining(['local', 'good']));
       process.env.KB_EXTERNAL_SHELF_ROOTS = ['/', parent, loop].join(path.delimiter);
       await expect(resolveKnowledgeBaseDir(rootDir, 'good')).rejects.toMatchObject({ code: 'VALIDATION' });
+    });
+  });
+
+  it('rejects paths ending with a path separator (#1515)', async () => {
+    await withLayout(async ({ rootDir }) => {
+      await expect(resolveKbPath(rootDir, 'local', 'note.md/', { mustExist: false }))
+        .rejects.toMatchObject({ code: 'VALIDATION' });
+      await expect(resolveKbPath(rootDir, 'local', 'note.md\\', { mustExist: false }))
+        .rejects.toMatchObject({ code: 'VALIDATION' });
     });
   });
 });

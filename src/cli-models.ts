@@ -5,6 +5,7 @@ import { isValidModelId, parseModelId } from './model-id.js';
 import {
   ActiveModelResolutionError,
   computeLegacyEnvDerivedId,
+  isNoActiveModelError,
   isRegisteredModel,
   listRegisteredModels,
   resolveActiveModel,
@@ -62,6 +63,9 @@ Verbs:
                         without an explicit \`--model=\` use the new active id.
   remove <id>           Delete the per-model index directory. Forces a
                         rebuild on the next \`kb models add <same id>\`.
+                        Refuses to delete the active model or when the active
+                        model cannot be determined (exit 2 on resolution
+                        errors, exit 1 on unexpected errors).
   gc --dry-run          Plan inactive model directory cleanup without
                         deleting anything. Reports active-by-file/env
                         protection, incomplete state, byte size, downgrade
@@ -169,8 +173,11 @@ async function runModelsList(rest: string[]): Promise<number> {
   let activeId: string | null = null;
   try {
     activeId = await resolveActiveModel();
-  } catch {
-    // No active resolvable; just don't mark any.
+  } catch (err) {
+    if (!isNoActiveModelError(err)) {
+      const detail = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`kb models list: warning: could not resolve active model: ${detail}\n`);
+    }
   }
   const rows = models.map((model) => modelListRow(model, activeId));
   if (format === 'json') {
@@ -381,9 +388,13 @@ async function runModelsAdd(rest: string[]): Promise<number> {
   try {
     await resolveActiveModel();
   } catch (err) {
-    if (err instanceof ActiveModelResolutionError) {
+    if (isNoActiveModelError(err)) {
       await writeActiveModelAtomic(modelId);
       process.stderr.write(`Marked ${modelId} as active (first registered model).\n`);
+    } else if (err instanceof ActiveModelResolutionError) {
+      process.stderr.write(
+        `kb models add: warning: leaving active model unchanged because current active model could not be resolved: ${err.message}\n`,
+      );
     } else {
       throw err;
     }
@@ -510,7 +521,15 @@ async function runModelsRemove(rest: string[]): Promise<number> {
   let activeId: string | null = null;
   try {
     activeId = await resolveActiveModel();
-  } catch { /* no active; remove freely */ }
+  } catch (err) {
+    if (!isNoActiveModelError(err)) {
+      const detail = err instanceof Error ? err.message : String(err);
+      process.stderr.write(
+        `kb models remove: cannot determine active model; refusing to remove "${id}": ${detail}\n`,
+      );
+      return err instanceof ActiveModelResolutionError ? 2 : 1;
+    }
+  }
   if (activeId === id) {
     const others = (await listRegisteredModels()).filter((m) => m.model_id !== id).map((m) => m.model_id).join(', ') || '<none>';
     process.stderr.write(
@@ -518,6 +537,32 @@ async function runModelsRemove(rest: string[]): Promise<number> {
       `Run \`kb models set-active <other>\` first. Other registered: ${others}\n`,
     );
     return 2;
+  }
+  if (KB_ACTIVE_MODEL !== '') {
+    let activeFile: ActiveFileSnapshot;
+    try {
+      activeFile = await readActiveFileSnapshot();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      process.stderr.write(
+        `kb models remove: cannot read active.txt; refusing to remove "${id}": ${detail}\n`,
+      );
+      return 1;
+    }
+    if (activeFile.status === 'malformed') {
+      process.stderr.write(
+        `kb models remove: active.txt is malformed; refusing to remove "${id}". Repair active.txt first.\n`,
+      );
+      return 2;
+    }
+    if (activeFile.status === 'valid' && activeFile.model_id === id) {
+      const others = (await listRegisteredModels()).filter((m) => m.model_id !== id).map((m) => m.model_id).join(', ') || '<none>';
+      process.stderr.write(
+        `kb models remove: refusing to remove "${id}" because active.txt names it (KB_ACTIVE_MODEL overrides it in this process). ` +
+        `Run \`kb models set-active <other>\` first. Other registered: ${others}\n`,
+      );
+      return 2;
+    }
   }
 
   if ((await pathExists(addingSentinelPath(id))) && !forceIncomplete) {
@@ -587,7 +632,13 @@ interface ModelsGcPlanEntry {
   incomplete_detail: string | null;
   bytes: number;
   hazards: string[];
-  proposed_action: 'keep-active' | 'keep-in-progress' | 'review-incomplete' | 'inspect-incomplete' | 'would-remove';
+  proposed_action:
+    | 'keep-active'
+    | 'keep-in-progress'
+    | 'review-active-malformed'
+    | 'review-incomplete'
+    | 'inspect-incomplete'
+    | 'would-remove';
 }
 
 interface ModelsGcPlan {
@@ -658,11 +709,13 @@ async function buildModelsGcPlan(): Promise<ModelsGcPlan> {
     const bytes = await directorySizeBytes(modelDir(modelId));
     const activeByFile = activeFile.model_id === modelId;
     const activeByEnv = activeEnvModelId === modelId;
+    const activeFileMalformed = activeFile.status === 'malformed';
     const hazards: string[] = [];
     if (registered?.downgrade_hazard) hazards.push('downgrade-hazard');
     if (incomplete !== null) hazards.push(`incomplete-${incomplete.status}`);
     if (activeByFile) hazards.push('active-by-file');
     if (activeByEnv) hazards.push('active-by-env');
+    if (activeFileMalformed) hazards.push('active-file-malformed');
 
     models.push({
       model_id: modelId,
@@ -675,7 +728,12 @@ async function buildModelsGcPlan(): Promise<ModelsGcPlan> {
       incomplete_detail: incomplete?.detail ?? null,
       bytes,
       hazards,
-      proposed_action: proposeModelsGcAction({ activeByFile, activeByEnv, incompleteStatus: incomplete?.status ?? null }),
+      proposed_action: proposeModelsGcAction({
+        activeByFile,
+        activeByEnv,
+        activeFileMalformed,
+        incompleteStatus: incomplete?.status ?? null,
+      }),
     });
   }
 
@@ -734,10 +792,12 @@ async function readActiveFileSnapshot(): Promise<ActiveFileSnapshot> {
 function proposeModelsGcAction(args: {
   activeByFile: boolean;
   activeByEnv: boolean;
+  activeFileMalformed: boolean;
   incompleteStatus: string | null;
 }): ModelsGcPlanEntry['proposed_action'] {
   if (args.activeByFile || args.activeByEnv) return 'keep-active';
   if (args.incompleteStatus === 'in_progress') return 'keep-in-progress';
+  if (args.activeFileMalformed) return 'review-active-malformed';
   if (args.incompleteStatus === 'stale_interrupted') return 'review-incomplete';
   if (args.incompleteStatus !== null) return 'inspect-incomplete';
   return 'would-remove';
@@ -748,6 +808,9 @@ function formatModelsGcPlan(plan: ModelsGcPlan): string {
   lines.push(`Model cleanup dry-run (${plan.models.length} model director${plan.models.length === 1 ? 'y' : 'ies'})`);
   lines.push(`Models root: ${plan.models_root}`);
   lines.push(`Active by file: ${plan.active_file.model_id ?? `<${plan.active_file.status}>`}`);
+  if (plan.active_file.status === 'malformed') {
+    lines.push('Warning: active.txt is malformed; models are marked review-active-malformed instead of would-remove.');
+  }
   lines.push(`Active by env: ${plan.active_env_model_id ?? '<unset>'}`);
   lines.push(`Total size: ${formatBytes(plan.total_bytes)}; would reclaim: ${formatBytes(plan.reclaimable_bytes)}`);
   if (plan.models.length === 0) {

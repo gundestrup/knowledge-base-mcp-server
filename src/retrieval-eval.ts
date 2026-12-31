@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { isDeepStrictEqual } from 'node:util';
 import { minimatch } from 'minimatch';
 import type { FaissIndexManager } from './FaissIndexManager.js';
 import type { ScoredDocument } from './formatter.js';
@@ -18,9 +19,7 @@ import {
 } from './hybrid-retrieval.js';
 import { applyRerankerIfEnabled, resolveRerankerConfig } from './reranker.js';
 import {
-  KB_RETRIEVAL_VIEWS_ENV,
   RETRIEVAL_VIEW_KINDS,
-  formatRetrievalViews,
   parseRetrievalViews,
   type RetrievalViewKind,
 } from './retrieval-views.js';
@@ -561,14 +560,39 @@ async function retrieveLexical(
   }
   const merged: LexicalSearchResult[] = [];
   for (const { kbName, kbPath } of kbs) {
-    const index = await LexicalIndex.load(kbName, kbPath);
-    if (index.numFiles() === 0) {
+    let index = await LexicalIndex.load(kbName, kbPath);
+    const missingViews = retrievalViews !== undefined
+      && retrievalViews.length > 0
+      && typeof index.hasRetrievalViews === 'function'
+      && !index.hasRetrievalViews(retrievalViews);
+    if (index.numFiles() === 0 || missingViews) {
       await withWriteLock(
         path.dirname(lexicalIndexFilePath(kbName)),
-        () => withRetrievalViewsForEvalIngest(retrievalViews, async () => {
-          await index.refresh();
-          await index.save();
-        }),
+        async () => {
+          const current = await LexicalIndex.load(kbName, kbPath);
+          const stillNeedsRefresh = current.numFiles() === 0
+            || (
+              retrievalViews !== undefined
+              && retrievalViews.length > 0
+              && typeof current.hasRetrievalViews === 'function'
+              && !current.hasRetrievalViews(retrievalViews)
+            );
+          if (!stillNeedsRefresh) {
+            index = current;
+            return;
+          }
+          const refreshViews = mergeRetrievalViews(
+            typeof current.indexedRetrievalViews === 'function' ? current.indexedRetrievalViews() : [],
+            retrievalViews,
+          );
+          if (refreshViews !== undefined) {
+            await current.refresh({ retrievalViews: refreshViews });
+          } else {
+            await current.refresh();
+          }
+          await current.save();
+          index = current;
+        },
       );
     }
     merged.push(...await index.query(query, k, { retrievalViews }));
@@ -631,22 +655,12 @@ function retrievalViewsForCase(fixtureCase: RetrievalEvalCase): RetrievalViewKin
   return undefined;
 }
 
-async function withRetrievalViewsForEvalIngest<T>(
-  views: readonly RetrievalViewKind[] | undefined,
-  fn: () => Promise<T>,
-): Promise<T> {
-  if (views === undefined || views.length === 0) return fn();
-  const previous = process.env[KB_RETRIEVAL_VIEWS_ENV];
-  process.env[KB_RETRIEVAL_VIEWS_ENV] = formatRetrievalViews(views);
-  try {
-    return await fn();
-  } finally {
-    if (previous === undefined) {
-      delete process.env[KB_RETRIEVAL_VIEWS_ENV];
-    } else {
-      process.env[KB_RETRIEVAL_VIEWS_ENV] = previous;
-    }
-  }
+function mergeRetrievalViews(
+  existing: readonly RetrievalViewKind[],
+  requested: readonly RetrievalViewKind[] | undefined,
+): RetrievalViewKind[] | undefined {
+  if (requested === undefined || requested.length === 0) return undefined;
+  return Array.from(new Set<RetrievalViewKind>([...existing, ...requested]));
 }
 
 function toScoredDocument(result: LexicalSearchResult): ScoredDocument {
@@ -941,7 +955,7 @@ function matchedJudgmentIndexes(
 ): Set<number> {
   const matched = new Set<number>();
   for (const doc of results) {
-    const index = bestMatchingJudgmentIndex(doc, judgments);
+    const index = bestMatchingJudgmentIndex(doc, judgments, matched);
     if (index !== undefined) matched.add(index);
   }
   return matched;
@@ -967,19 +981,18 @@ function alphaNdcgAt(
 ): number {
   const seenJudgments = new Set<number>();
   const groupSets = results.map((doc) => {
-    const groups = new Set<string>();
-    for (let i = 0; i < judgments.length; i += 1) {
-      if (seenJudgments.has(i)) continue;
-      if (!documentMatchesSource(doc, judgments[i].source)) continue;
-      seenJudgments.add(i);
-      for (const group of judgments[i].groups ?? []) groups.add(group);
-    }
-    return Array.from(groups);
+    const match = bestMatchingJudgmentIndex(doc, judgments, seenJudgments);
+    if (match === undefined) return [];
+    seenJudgments.add(match);
+    return Array.from(new Set(judgments[match].groups ?? []));
   });
   const dcg = alphaDcg(groupSets, cutoff, alpha);
   const ideal = idealAlphaDcg(judgments, cutoff, alpha);
-  return ideal === 0 ? 0 : dcg / ideal;
+  // Clamp as a safeguard against floating-point overshoot or exact-search node-budget fallback.
+  return ideal === 0 ? 0 : Math.min(1, dcg / ideal);
 }
+
+const MAX_EXACT_IDEAL_ALPHA_DCG_NODES = 20_000;
 
 function alphaDcg(
   groupSets: readonly string[][],
@@ -1007,17 +1020,22 @@ function idealAlphaDcg(
   cutoff: number,
   alpha: number,
 ): number {
-  const remaining = judgments
-    .map((judgment) => Array.from(new Set(judgment.groups ?? [])))
+  const groupSets = judgments
+    .map((judgment) => Array.from(new Set(judgment.groups ?? [])).sort())
     .filter((groups) => groups.length > 0);
-  const chosen: string[][] = [];
-  const seenByGroup = new Map<string, number>();
-  while (chosen.length < cutoff && remaining.length > 0) {
+  const limit = Math.min(cutoff, groupSets.length);
+  if (limit <= 0) return 0;
+
+  // Greedy warm-start gives a tight lower bound (and fallback if the exact search hits its budget).
+  const remaining = groupSets.slice();
+  const greedyChosen: string[][] = [];
+  const greedySeen = new Map<string, number>();
+  while (greedyChosen.length < limit && remaining.length > 0) {
     let bestIdx = 0;
     let bestGain = Number.NEGATIVE_INFINITY;
     remaining.forEach((groups, idx) => {
       const gain = groups.reduce((sum, group) => {
-        const seen = seenByGroup.get(group) ?? 0;
+        const seen = greedySeen.get(group) ?? 0;
         return sum + ((1 - alpha) ** seen);
       }, 0);
       if (gain > bestGain) {
@@ -1026,12 +1044,92 @@ function idealAlphaDcg(
       }
     });
     const [next] = remaining.splice(bestIdx, 1);
-    chosen.push(next);
+    greedyChosen.push(next);
     for (const group of next) {
-      seenByGroup.set(group, (seenByGroup.get(group) ?? 0) + 1);
+      greedySeen.set(group, (greedySeen.get(group) ?? 0) + 1);
     }
   }
-  return alphaDcg(chosen, cutoff, alpha);
+  let bestDcg = alphaDcg(greedyChosen, limit, alpha);
+  if (alpha < 0 || alpha > 1 || limit === 1) {
+    return bestDcg;
+  }
+
+  // Exact branch-and-bound over distinct group-sets with multiplicities so
+  // non-greedy optima (e.g. J1=[a,b], J2=[a,c], J3=[b,d], cutoff=2) are found.
+  const buckets = new Map<string, { groups: string[]; count: number }>();
+  for (const groups of groupSets) {
+    const key = JSON.stringify(groups);
+    const existing = buckets.get(key);
+    if (existing !== undefined) {
+      existing.count += 1;
+    } else {
+      buckets.set(key, { groups, count: 1 });
+    }
+  }
+  const items = Array.from(buckets.values());
+  const discounts = Array.from({ length: limit }, (_, idx) => 1 / Math.log2(idx + 2));
+  const seenByGroup = new Map<string, number>();
+  let visitedNodes = 0;
+
+  const marginalGain = (groups: readonly string[]): number => {
+    let gain = 0;
+    for (const group of groups) {
+      gain += (1 - alpha) ** (seenByGroup.get(group) ?? 0);
+    }
+    return gain;
+  };
+
+  const dfs = (depth: number, currentDcg: number): void => {
+    if (depth === limit) {
+      if (currentDcg > bestDcg) bestDcg = currentDcg;
+      return;
+    }
+    if (visitedNodes >= MAX_EXACT_IDEAL_ALPHA_DCG_NODES) return;
+    visitedNodes += 1;
+
+    const candidates: Array<{ idx: number; gain: number; count: number }> = [];
+    for (let idx = 0; idx < items.length; idx += 1) {
+      const item = items[idx];
+      if (item.count <= 0) continue;
+      candidates.push({ idx, gain: marginalGain(item.groups), count: item.count });
+    }
+    candidates.sort((a, b) => b.gain - a.gain);
+
+    // Since (1 - alpha)^seen is non-increasing for alpha in [0, 1], pairing the
+    // top remaining current gains with the remaining position discounts is an
+    // admissible upper bound.
+    let upperBound = currentDcg;
+    let slot = depth;
+    for (const candidate of candidates) {
+      const take = Math.min(candidate.count, limit - slot);
+      for (let t = 0; t < take; t += 1) {
+        upperBound += candidate.gain * discounts[slot];
+        slot += 1;
+      }
+      if (slot >= limit) break;
+    }
+    if (upperBound <= bestDcg + 1e-12) return;
+
+    const discount = discounts[depth];
+    for (const candidate of candidates) {
+      const item = items[candidate.idx];
+      item.count -= 1;
+      for (const group of item.groups) {
+        seenByGroup.set(group, (seenByGroup.get(group) ?? 0) + 1);
+      }
+      dfs(depth + 1, currentDcg + candidate.gain * discount);
+      for (const group of item.groups) {
+        const nextSeen = (seenByGroup.get(group) ?? 1) - 1;
+        if (nextSeen === 0) seenByGroup.delete(group);
+        else seenByGroup.set(group, nextSeen);
+      }
+      item.count += 1;
+      if (visitedNodes >= MAX_EXACT_IDEAL_ALPHA_DCG_NODES) return;
+    }
+  };
+
+  dfs(0, 0);
+  return bestDcg;
 }
 
 function reciprocalRankAt(
@@ -1072,20 +1170,24 @@ function ndcgAt(
   judgments: readonly RelevanceJudgment[],
   cutoff: number,
 ): number {
+  const maxRelevance = judgments.reduce(
+    (max, judgment) => Math.max(max, judgment.relevance),
+    0,
+  );
   const seen = new Set<number>();
   let dcg = 0;
   for (let idx = 0; idx < Math.min(results.length, cutoff); idx += 1) {
     const match = bestMatchingJudgmentIndex(results[idx], judgments, seen);
     if (match === undefined) continue;
     seen.add(match);
-    dcg += gradedGain(judgments[match].relevance) / Math.log2(idx + 2);
+    dcg += gradedGain(judgments[match].relevance, maxRelevance) / Math.log2(idx + 2);
   }
 
   const ideal = judgments
     .map((judgment) => judgment.relevance)
     .sort((a, b) => b - a)
     .slice(0, cutoff)
-    .reduce((sum, relevance, idx) => sum + (gradedGain(relevance) / Math.log2(idx + 2)), 0);
+    .reduce((sum, relevance, idx) => sum + (gradedGain(relevance, maxRelevance) / Math.log2(idx + 2)), 0);
   return ideal === 0 ? 0 : dcg / ideal;
 }
 
@@ -1106,7 +1208,12 @@ function bestMatchingJudgmentIndex(
   return bestIndex;
 }
 
-function gradedGain(relevance: number): number {
+function gradedGain(relevance: number, maxRelevance: number = 0): number {
+  if (maxRelevance > 1000) {
+    if (relevance === 0) return 0;
+    // Scale both numerator and denominator by 2^-maxRelevance to avoid Infinity/NaN overflow.
+    return (2 ** (relevance - maxRelevance)) - (2 ** -maxRelevance);
+  }
   return (2 ** relevance) - 1;
 }
 
@@ -1302,7 +1409,7 @@ function readPath(input: unknown, dotPath: string): unknown {
 }
 
 function deepEqual(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return isDeepStrictEqual(a, b);
 }
 
 function isStale(s: Staleness): boolean {

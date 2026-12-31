@@ -15,6 +15,8 @@ import {
   KNOWLEDGE_BASES_ROOT_DIR,
 } from './config/paths.js';
 import { resolveRefreshQuiesceMs } from './config/ingest.js';
+import { resolveContextualConcurrency } from './config/contextual-preface.js';
+import { createContextualSlotPool } from './contextual-preface.js';
 import {
   backendForIndexType,
   resolveHnswIndexConfig,
@@ -106,6 +108,7 @@ import {
 import {
   classifyManifestUpdate,
   loadAndChunkScannedFile,
+  loadRebuildScans,
   type LoadAndChunkResult,
 } from './faiss-update-ingest.js';
 import {
@@ -525,12 +528,18 @@ export class FaissIndexManager {
     await withSidecarLock(() => this.purgeStaleSidecarsLocked(reason));
   }
 
+  private async clearMetadataSidecarLocked(): Promise<void> {
+    await deleteMetadataSidecar(this.metadataSidecarPath());
+    this.metadataSidecarCache = null;
+    this.metadataSidecarMissingLogged = false;
+  }
+
+  private async invalidateMetadataSidecar(): Promise<void> {
+    await withSidecarLock(() => this.clearMetadataSidecarLocked());
+  }
+
   private async purgeStaleSidecarsLocked(reason: SidecarPurgeReason): Promise<void> {
-    await purgeStaleKbSidecars(this.modelId, reason, async () => {
-      await deleteMetadataSidecar(this.metadataSidecarPath());
-      this.metadataSidecarCache = null;
-      this.metadataSidecarMissingLogged = false;
-    });
+    await purgeStaleKbSidecars(this.modelId, reason, () => this.clearMetadataSidecarLocked());
   }
 
   private async purgePersistedIndexStore(reason: PersistedStorePurgeReason): Promise<void> {
@@ -543,6 +552,7 @@ export class FaissIndexManager {
       resolveActiveIndexFilePath: () => this.resolveActiveIndexFilePath(),
       purgePersistedIndexStore: (reason) => this.purgePersistedIndexStore(reason),
       purgeStaleSidecars: (reason) => this.purgeStaleSidecars(reason),
+      invalidateMetadataSidecar: () => this.invalidateMetadataSidecar(),
     });
   }
 
@@ -572,19 +582,26 @@ export class FaissIndexManager {
    */
   private async refreshMetadataSidecar(): Promise<void> {
     if (!this.faissIndex) return;
-    const entries = this.faissIndex.docstoreEntries();
-    const rows: MetadataSidecarRow[] = [];
-    for (const [docstoreId, document] of entries) {
-      const row = buildSidecarRowFromDocument(docstoreId, document);
-      if (row !== null) rows.push(row);
+    try {
+      const entries = this.faissIndex.docstoreEntries();
+      const rows: MetadataSidecarRow[] = [];
+      for (const [docstoreId, document] of entries) {
+        const row = buildSidecarRowFromDocument(docstoreId, document);
+        if (row !== null) rows.push(row);
+      }
+      const sidecarPath = this.metadataSidecarPath();
+      await withSidecarLock(() =>
+        writeMetadataSidecar({ sidecarPath, modelId: this.modelId, rows }),
+      );
+      this.metadataSidecarAllowedForLoadedStore = true;
+      this.metadataSidecarCache = null;
+      this.metadataSidecarMissingLogged = false;
+    } catch (error) {
+      // Issue #1496 — never leave a pre-save sidecar or cache alive after a
+      // failed refresh; equal totalChunks would short-circuit scoped queries.
+      await this.invalidateMetadataSidecar();
+      throw error;
     }
-    const sidecarPath = this.metadataSidecarPath();
-    await withSidecarLock(() =>
-      writeMetadataSidecar({ sidecarPath, modelId: this.modelId, rows }),
-    );
-    this.metadataSidecarAllowedForLoadedStore = true;
-    this.metadataSidecarCache = null;
-    this.metadataSidecarMissingLogged = false;
   }
 
   /**
@@ -1106,7 +1123,8 @@ export class FaissIndexManager {
                   `rebuilding the full FAISS index to avoid stale vectors from files that ` +
                   `are no longer ingestable.`,
           );
-          await this.purgeStaleSidecars(rebuildReason);
+          // Issue #1510 — defer purgeStaleSidecars(rebuildReason) until after
+          // the quiescence deferral check passes in updateIndex().
         } else if (freshnessCheck.status === 'unavailable') {
           logger.warn(
             `Freshness manifest for model ${this.modelId} is missing, unreadable, or ` +
@@ -1236,8 +1254,10 @@ export class FaissIndexManager {
         semanticRecord.extrasWireVisible === FRONTMATTER_EXTRAS_WIRE_VISIBLE;
       let semanticBackfillIncomplete = false;
       let requiresFullRebuild = false;
+      let hadIndexBeforeFullRebuild = false;
       const successfulIndexedFiles: Array<{ knowledgeBasePath: string; relativePath: string }> = [];
       const fsConcurrency = resolveFsConcurrency();
+      const acquireContextualSlot = createContextualSlotPool(resolveContextualConcurrency());
 
       const {
         anyFileProcessed,
@@ -1298,6 +1318,7 @@ export class FaissIndexManager {
               fileHash: scan.fileHash,
             },
             preloadedContent: semanticPrecheck,
+            acquireContextualSlot,
           }),
         }),
       );
@@ -1388,6 +1409,7 @@ export class FaissIndexManager {
         runSummary.index_mutated = false;
         shouldPurgePersistedIndexIfEmpty = false;
         skipFallbackBuild = true;
+        skipFreshnessManifestWrite = true;
         requiresFullRebuild = false;
         changedFileDocuments.length = 0;
         metadataOnlyFileUpdates.length = 0;
@@ -1424,8 +1446,37 @@ export class FaissIndexManager {
         await this.updateIndex(undefined, opts);
         return;
       }
+      const abortEmptyRebuildWithFailures =
+        (freshnessMismatchRebuild || (forceReindex && hadActiveIndexBeforeForce)) &&
+        this.faissIndex === null &&
+        deferredNonQuiescentPaths.size === 0 &&
+        !requiresFullRebuild &&
+        changedFileDocuments.length === 0 &&
+        runSummary.failure_count > 0;
+      if (abortEmptyRebuildWithFailures) {
+        await this.reloadPersistedIndex();
+        runSummary.index_mutated = false;
+        shouldPurgePersistedIndexIfEmpty = false;
+        skipFallbackBuild = true;
+        skipFreshnessManifestWrite = true;
+        metadataOnlyFileUpdates.length = 0;
+        runSummary.chunks_attempted = 0;
+        logger.warn(
+          `Keeping existing persisted FAISS index and sidecars for model ${this.modelId} ` +
+            `because ${forceReindex ? 'forced rebuild' : rebuildReason} produced no replacement ` +
+            `documents while ${runSummary.failure_count} failure(s) occurred; a later refresh will retry.`,
+        );
+      }
+      if (
+        freshnessMismatchRebuild &&
+        !abortEmptyRebuildWithFailures &&
+        deferredNonQuiescentPaths.size === 0 &&
+        rebuildReason !== 'deleted_sources'
+      ) {
+        await this.purgeStaleSidecars(rebuildReason);
+      }
       if (requiresFullRebuild) {
-        const hadIndexBeforeFullRebuild = this.faissIndex !== null;
+        hadIndexBeforeFullRebuild = this.faissIndex !== null;
         const deferredCountBeforeFullRebuild = deferredNonQuiescentPaths.size;
         markIndexMutated();
         this.faissIndex = null;
@@ -1436,16 +1487,13 @@ export class FaissIndexManager {
           'Rebuilding the full FAISS index because at least one changed file ' +
             'could not be updated incrementally without leaving stale vectors.',
         );
-        for (const scan of indexableScans) {
-          const result = await loadAndChunkScannedFile(scan, {
-            quiescence: {
-              mode: 'stat-and-hash',
-              refreshQuiesceMs,
-              fileSize: scan.fileSize,
-              mtimeMs: scan.mtimeMs,
-              fileHash: scan.fileHash,
-            },
-          });
+        const rebuildResults = await loadRebuildScans(indexableScans, {
+          loaderFailurePaths,
+          fsConcurrency,
+          refreshQuiesceMs,
+          acquireContextualSlot,
+        });
+        for (const { scan, result } of rebuildResults) {
           if (result.kind === 'deferred') {
             recordDeferredNonQuiescentPath(scan.filePath, result.warning);
             continue;
@@ -1591,15 +1639,26 @@ export class FaissIndexManager {
         const fallbackDocuments: IngestedFileEntry[] = [];
         for (const { knowledgeBaseName, knowledgeBasePath, filePaths } of knowledgeBaseFiles) {
           for (const filePath of filePaths) {
-            if (deferredNonQuiescentPaths.has(filePath)) {
+            if (deferredNonQuiescentPaths.has(filePath) || loaderFailurePaths.has(filePath)) {
               continue;
             }
             const relativePath = path.relative(knowledgeBasePath, filePath);
-            let fileHash: string | null = null;
+            let fileHash: string;
             try {
               fileHash = await calculateSHA256(filePath);
-            } catch {
-              // The first pass already records read failures. Avoid double-counting here.
+            } catch (error: unknown) {
+              // Skip files that vanished after the first pass; record other read errors
+              // without ingesting with a placeholder hash.
+              if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+                logger.warn(`Quarantining unreadable fallback file ${filePath}:`, toError(error));
+                runSummary.files_skipped += 1;
+                loaderFailurePaths.add(filePath);
+                recordFailure(relativePath, 'load', error);
+                await recordQuarantineFailure(knowledgeBasePath, relativePath, null, error);
+              } else {
+                logger.debug(`Skipping fallback file that vanished after scan: ${filePath}`);
+              }
+              continue;
             }
             const retryDecision = await shouldRetryIngest(
               knowledgeBasePath,
@@ -1612,9 +1671,8 @@ export class FaissIndexManager {
             const result = await loadAndChunkScannedFile(
               { knowledgeBaseName, filePath, relativePath },
               {
-                quiescence: fileHash === null
-                  ? { mode: 'none' }
-                  : { mode: 'hash-only', refreshQuiesceMs, fileHash },
+                quiescence: { mode: 'hash-only', refreshQuiesceMs, fileHash },
+                acquireContextualSlot,
               },
             );
             if (result.kind === 'deferred') {
@@ -1625,16 +1683,14 @@ export class FaissIndexManager {
               if (result.phase === 'load') {
                 logger.warn(`Quarantining fallback load failure for ${filePath}:`, toError(result.error));
               }
-              if (!loaderFailurePaths.has(filePath)) {
-                runSummary.files_skipped += 1;
-                recordFailure(relativePath, result.phase, result.error);
-                await recordQuarantineFailure(
-                  knowledgeBasePath,
-                  relativePath,
-                  fileHash,
-                  result.error,
-                );
-              }
+              runSummary.files_skipped += 1;
+              recordFailure(relativePath, result.phase, result.error);
+              await recordQuarantineFailure(
+                knowledgeBasePath,
+                relativePath,
+                fileHash,
+                result.error,
+              );
               continue;
             }
             const { documents, semanticHash: fallbackSemanticHash } = result;
@@ -1656,7 +1712,7 @@ export class FaissIndexManager {
                 documents,
                 manifest: buildChunkManifest(
                   documents,
-                  fileHash ?? '0'.repeat(64),
+                  fileHash,
                   fallbackSemanticHash,
                 ),
               });
@@ -1710,6 +1766,21 @@ export class FaissIndexManager {
             });
             await progress.reportIndexed(entry.filePath);
           }
+        }
+      }
+
+      if (hadIndexBeforeFullRebuild && this.faissIndex === null) {
+        if (runSummary.failure_count > 0 || deferredNonQuiescentPaths.size > 0) {
+          await this.reloadPersistedIndex();
+          runSummary.index_mutated = false;
+          shouldPurgePersistedIndexIfEmpty = false;
+          skipFreshnessManifestWrite = true;
+          logger.warn(
+            `Keeping existing persisted FAISS index for ${this.modelId}: empty full rebuild had ` +
+              `${runSummary.failure_count} failure(s), ${deferredNonQuiescentPaths.size} deferred file(s).`,
+          );
+        } else {
+          shouldPurgePersistedIndexIfEmpty = true;
         }
       }
 
@@ -2150,16 +2221,24 @@ export class FaissIndexManager {
   getStats(): {
     totalChunks: number;
     chunkCountsByKb: Record<string, number>;
+    contextualChunkCountsByKb: Record<string, number>;
     dim: number | null;
     indexType: SearchIndexType;
   } {
     if (!this.faissIndex) {
-      return { totalChunks: 0, chunkCountsByKb: {}, dim: null, indexType: this.indexType };
+      return {
+        totalChunks: 0,
+        chunkCountsByKb: {},
+        contextualChunkCountsByKb: {},
+        dim: null,
+        indexType: this.indexType,
+      };
     }
     const totalChunks = this.faissIndex.totalVectors();
     const dim = this.faissIndex.vectorDimension();
     const chunkCountsByKb = this.faissIndex.chunkCountsByKnowledgeBase();
-    return { totalChunks, chunkCountsByKb, dim, indexType: this.indexType };
+    const contextualChunkCountsByKb = this.faissIndex.contextualPrefaceCountsByKnowledgeBase?.() ?? {};
+    return { totalChunks, chunkCountsByKb, contextualChunkCountsByKb, dim, indexType: this.indexType };
   }
 
   private getDocstoreDocuments(): Document[] {

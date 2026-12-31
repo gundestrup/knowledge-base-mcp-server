@@ -8,6 +8,7 @@
 // depends on this file.
 
 import { readFileSync } from 'node:fs';
+import { logger } from './logger.js';
 
 export type McpTransport = 'stdio' | 'sse' | 'http';
 
@@ -159,14 +160,28 @@ function parsePositiveInteger(
  * safe direction for an allow-list. Tightening this into a hard reject is
  * tracked separately in #77's issue body.
  */
-export function normalizeOrigin(origin: string): string {
+export function classifyOrigin(origin: string): { normalized: string; malformed: boolean } {
   const trimmed = origin.endsWith('/') ? origin.slice(0, -1) : origin;
   try {
     const url = new URL(trimmed);
-    return `${url.protocol}//${url.host}`;
+    const hasUnexpectedComponent =
+      url.username !== '' ||
+      url.password !== '' ||
+      url.search !== '' ||
+      url.hash !== '' ||
+      (url.pathname !== '/' && url.pathname !== '') ||
+      /^https?:\/\/[^/?#]*@/i.test(trimmed);
+    if (hasUnexpectedComponent) {
+      return { normalized: trimmed.toLowerCase(), malformed: true };
+    }
+    return { normalized: `${url.protocol}//${url.host}`, malformed: false };
   } catch {
-    return trimmed.toLowerCase();
+    return { normalized: trimmed.toLowerCase(), malformed: true };
   }
+}
+
+export function normalizeOrigin(origin: string): string {
+  return classifyOrigin(origin).normalized;
 }
 
 function parseAllowedOrigins(raw: string | undefined): string[] {
@@ -182,7 +197,15 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
       "MCP_ALLOWED_ORIGINS='*' is rejected; list explicit origins (see RFC 008 §6.4 / §7.6)",
     );
   }
-  return entries.map((entry) => normalizeOrigin(entry));
+  return entries.map((entry) => {
+    const { normalized, malformed } = classifyOrigin(entry);
+    if (malformed) {
+      logger.warn(
+        `MCP_ALLOWED_ORIGINS entry '${entry}' is not a canonical origin (scheme://host[:port]); keeping it verbatim so it fails closed as deny`,
+      );
+    }
+    return normalized;
+  });
 }
 
 function resolveAuthToken(env: NodeJS.ProcessEnv): string | undefined {

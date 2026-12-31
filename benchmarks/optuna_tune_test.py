@@ -83,6 +83,33 @@ class ReplayConfigTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertEqual(json.loads(output_path.read_text(encoding="utf-8")), {"chunk": "768"})
 
+    def test_read_metric_rejects_boolean_values(self) -> None:
+        with self.assertRaises(TypeError):
+            optuna_tune.read_metric({"metrics": {"score": True}}, "metrics.score")
+        with self.assertRaises(TypeError):
+            optuna_tune.read_metric({"metrics": {"score": False}}, "metrics.score")
+
+    def test_read_metric_and_write_replay_config_reject_non_finite_values(self) -> None:
+        with self.assertRaises(ValueError):
+            optuna_tune.read_metric({"metrics": {"score": float("nan")}}, "metrics.score")
+        with self.assertRaises(ValueError):
+            optuna_tune.read_metric({"metrics": {"score": float("inf")}}, "metrics.score")
+        with tempfile.TemporaryDirectory(prefix="kb-optuna-nan-test-") as tmp:
+            out_path = Path(tmp) / "best.json"
+            args = SimpleNamespace(
+                best_config_out=str(out_path),
+                command=["npm", "run", "bench"],
+                direction="maximize",
+                metric="metrics.score",
+                study_name="nan-study",
+            )
+            study = SimpleNamespace(
+                best_trial=SimpleNamespace(number=0, params={"KB_CHUNK_SIZE": 256}),
+                best_value=float("nan"),
+            )
+            with self.assertRaises(ValueError):
+                optuna_tune.write_replay_config(study, args)
+
 
 if __name__ == "__main__":
     unittest.main()

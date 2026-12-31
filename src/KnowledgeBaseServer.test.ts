@@ -500,6 +500,36 @@ describe('KnowledgeBaseServer handlers', () => {
     expect(parsed).toEqual([]);
   });
 
+  it('handleListModels logs a warning when active.txt is malformed instead of swallowing silently (#1543)', async () => {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-server-listmodels-warn-'));
+    const faissDir = path.join(tempDir, '.faiss');
+    process.env.KNOWLEDGE_BASES_ROOT_DIR = tempDir;
+    process.env.FAISS_INDEX_PATH = faissDir;
+    process.env.EMBEDDING_PROVIDER = 'huggingface';
+    process.env.HUGGINGFACE_API_KEY = 'test-key';
+
+    const idA = 'huggingface__BAAI-bge-small-en-v1.5';
+    await fsp.mkdir(path.join(faissDir, 'models', idA), { recursive: true });
+    await fsp.writeFile(path.join(faissDir, 'models', idA, 'model_name.txt'), 'BAAI/bge-small-en-v1.5');
+    await fsp.writeFile(path.join(faissDir, 'active.txt'), '../corrupt\n');
+
+    const stderrSpy = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const server = await freshServer();
+      const result = await server['handleListModels']();
+      expect(result.isError).toBeUndefined();
+      const parsed = JSON.parse(result.content[0].text);
+      expect(parsed).toEqual([
+        expect.objectContaining({ model_id: idA, active: false }),
+      ]);
+      const warnings = stderrSpy.mock.calls.map((c) => String(c[0])).join('');
+      expect(warnings).toContain('list_models: could not resolve active model');
+      expect(warnings).toContain('active.txt is malformed');
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
   // --- handleRetrieveKnowledge model_name override (RFC 013 M3) -------------
 
   it('handleRetrieveKnowledge with model_name=<unregistered> returns isError: true with hint', async () => {
@@ -903,6 +933,13 @@ describe('KnowledgeBaseServer handlers', () => {
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text).error.code).toBe('VALIDATION');
     expect(similaritySearchMock).not.toHaveBeenCalled();
+  });
+
+  it('treats whitespace-only knowledge_base_names entries as no subset (#1607)', async () => {
+    const { resolveKbSubsetScope } = await import('./mcp-retrieve-knowledge.js');
+    await expect(resolveKbSubsetScope('alpha', ['   ', '\t'])).resolves.toEqual({
+      names: undefined,
+    });
   });
 
   it('handleRetrieveKnowledge fails closed with KB_NOT_FOUND for an unknown name in the subset (#975)', async () => {
@@ -3997,6 +4034,120 @@ describe('KnowledgeBaseServer handlers', () => {
       expect(root?.attributes['kb.request_id']).toBe(askEvent?.request_id);
     } finally {
       otel.resetOtelForTesting();
+    }
+  });
+
+  it('handleAskKnowledge updates lexical_coverage across cache hits in hybrid and lexical modes (#1494)', async () => {
+    const prevAskCache = process.env.KB_ASK_CACHE;
+    try {
+      const tempDir = await setRetrieveEnv();
+      process.env.KB_ASK_CACHE = 'on';
+      process.env.KB_LLM_FAKE = 'on';
+      delete process.env.KB_LLM_ENDPOINT;
+      const alphaDir = path.join(tempDir, 'alpha');
+      const betaDir = path.join(tempDir, 'beta');
+      const gammaDir = path.join(tempDir, 'gamma');
+      await fsp.mkdir(alphaDir, { recursive: true });
+      await fsp.mkdir(betaDir, { recursive: true });
+      await fsp.mkdir(gammaDir, { recursive: true });
+      await fsp.writeFile(path.join(alphaDir, 'doc.md'), 'alpha ask coverage fixture.\n');
+      await fsp.writeFile(path.join(betaDir, 'doc.md'), 'beta ask coverage fixture.\n');
+      await fsp.writeFile(path.join(gammaDir, 'doc.md'), 'gamma stays outside the requested subset.\n');
+      const alphaLexicalFile = path.join(process.env.FAISS_INDEX_PATH as string, 'lexical', 'alpha', 'index.json');
+      const betaLexicalFile = path.join(process.env.FAISS_INDEX_PATH as string, 'lexical', 'beta', 'index.json');
+      similaritySearchMock.mockResolvedValue([]);
+
+      const server = await freshServer();
+      const { defaultAnswerCache } = await import('./ask-answer-cache.js');
+      expect(defaultAnswerCache.enabled).toBe(true);
+
+      const setCorruptState = async (alphaBad: boolean, betaBad: boolean): Promise<void> => {
+        if (alphaBad) {
+          await fsp.mkdir(path.dirname(alphaLexicalFile), { recursive: true });
+          await fsp.writeFile(alphaLexicalFile, '{not-json', 'utf-8');
+        } else {
+          await fsp.rm(alphaLexicalFile, { force: true });
+        }
+        if (betaBad) {
+          await fsp.mkdir(path.dirname(betaLexicalFile), { recursive: true });
+          await fsp.writeFile(betaLexicalFile, '{not-json', 'utf-8');
+        } else {
+          await fsp.rm(betaLexicalFile, { force: true });
+        }
+      };
+
+      const states: Array<[boolean, boolean]> = [
+        [false, false],
+        [true, false],
+        [false, true],
+        [true, true],
+        [false, false],
+      ];
+
+      // Hybrid mode: total lexical failure keeps dense synthesis and reports 2/2.
+      const hybridObserved: Array<unknown> = [];
+      for (const [alphaBad, betaBad] of states) {
+        await setCorruptState(alphaBad, betaBad);
+        const result = await server['handleAskKnowledge']({
+          query: 'ZZZZZZ_QHYB_1494',
+          knowledge_base_names: ['alpha', 'beta'],
+          search_mode: 'hybrid',
+          timing: false,
+        });
+        expect(result.isError).toBeUndefined();
+        const textPayload = JSON.parse((result.content[0] as { text: string }).text) as Record<string, unknown>;
+        const structuredPayload = (result as { structuredContent?: Record<string, unknown> }).structuredContent;
+        expect(structuredPayload).toEqual(textPayload);
+        expect(textPayload.abstention_reason).toBe('no_retrieved_context');
+        expect(textPayload.timing).toBeUndefined();
+        hybridObserved.push(textPayload.lexical_coverage);
+      }
+      expect(hybridObserved).toEqual([
+        undefined,
+        { scoped: 2, failed: 1 },
+        { scoped: 2, failed: 1 },
+        { scoped: 2, failed: 2 },
+        undefined,
+      ]);
+      expect((await defaultAnswerCache.stats()).outcomes).toMatchObject({ miss: 1, hit: 4 });
+
+      // Lexical mode: total lexical failure stops synthesis with isError: true.
+      const lexicalObserved: Array<unknown> = [];
+      for (const [alphaBad, betaBad] of states) {
+        await setCorruptState(alphaBad, betaBad);
+        const result = await server['handleAskKnowledge']({
+          query: 'ZZZZZZ_QLEX_1494',
+          knowledge_base_names: ['alpha', 'beta'],
+          search_mode: 'lexical',
+          timing: false,
+        });
+        if (alphaBad && betaBad) {
+          expect(result.isError).toBe(true);
+          expect((result.content[0] as { text: string }).text).toContain(
+            'lexical retrieval failed for every scoped knowledge base: alpha, beta',
+          );
+          lexicalObserved.push('error');
+          continue;
+        }
+        expect(result.isError).toBeUndefined();
+        const textPayload = JSON.parse((result.content[0] as { text: string }).text) as Record<string, unknown>;
+        const structuredPayload = (result as { structuredContent?: Record<string, unknown> }).structuredContent;
+        expect(structuredPayload).toEqual(textPayload);
+        expect(textPayload.abstention_reason).toBe('no_retrieved_context');
+        expect(textPayload.timing).toBeUndefined();
+        lexicalObserved.push(textPayload.lexical_coverage);
+      }
+      expect(lexicalObserved).toEqual([
+        undefined,
+        { scoped: 2, failed: 1 },
+        { scoped: 2, failed: 1 },
+        'error',
+        undefined,
+      ]);
+      expect((await defaultAnswerCache.stats()).outcomes).toMatchObject({ miss: 2, hit: 7 });
+    } finally {
+      if (prevAskCache === undefined) delete process.env.KB_ASK_CACHE;
+      else process.env.KB_ASK_CACHE = prevAskCache;
     }
   });
 

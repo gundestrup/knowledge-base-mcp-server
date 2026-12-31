@@ -88,10 +88,20 @@ describe('scanForInjectionSignals — Unicode obfuscation', () => {
 
   it('leaves neighboring code points and lone surrogates unflagged', () => {
     const text = String.fromCodePoint(
-      0x200A, 0x200E, 0xFEFE, 0xFF00, 0x2029, 0x202F, 0x2065, 0x206A,
+      0x200A, 0x2010, 0xFEFE, 0xFF00, 0x2029, 0x202F, 0x2065, 0x206A,
       0xE001F, 0xE0080, 0xD800, 0x61, 0xDFFF,
     );
     expect(scanForInjectionSignals(text)).toEqual([]);
+  });
+
+  it('flags LRM, RLM, ALM, word joiner, and Unicode tag introducer (#1518)', () => {
+    expect(scanForInjectionSignals(String.fromCodePoint(0x200E, 0x200F, 0x061C, 0x2060, 0xE0001))).toEqual([
+      { rule: 'Obfuscation.BidiControl', span_start: 0, span_end: 1 },
+      { rule: 'Obfuscation.BidiControl', span_start: 1, span_end: 2 },
+      { rule: 'Obfuscation.BidiControl', span_start: 2, span_end: 3 },
+      { rule: 'Obfuscation.ZeroWidth', span_start: 3, span_end: 4 },
+      { rule: 'Obfuscation.UnicodeTag', span_start: 4, span_end: 6 },
+    ]);
   });
 
   it('keeps exact v1 spans when invisible controls are present', () => {
@@ -493,5 +503,17 @@ describe('markdown rules — pathological inputs stay near-linear (issue #1348)'
     expect(content.slice(signal!.span_start, signal!.span_end)).toBe(
       '[b](https://evil.example/c?x=1)',
     );
+  });
+
+  it('flags angle-bracketed remote and data image destinations (#1606)', () => {
+    for (const content of [
+      '![x](<https://evil.com/leak>)',
+      '![x](<http://evil.com/leak?a=1> "title")',
+      '![x](<data:image/svg+xml;base64,PHN2Zz4=>)',
+    ]) {
+      const rules = scanForInjectionSignals(content).map((s) => s.rule);
+      expect(rules).toContain('IndirectExfil.MarkdownImage');
+    }
+    expect(scanForInjectionSignals('![x](<./local.png>)')).toEqual([]);
   });
 });

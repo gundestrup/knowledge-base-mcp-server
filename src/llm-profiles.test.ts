@@ -5,6 +5,7 @@ import fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import {
+  assertProfileName,
   createExternalProfile,
   createManagedProfile,
   listProfiles,
@@ -77,6 +78,24 @@ describe('llm-profiles', () => {
       // share one temp file — each write must get its own.
       expect(new Set(tmpPaths).size).toBe(tmpPaths.length);
       expect(tmpPaths).toHaveLength(4);
+    });
+  });
+
+  it('rejects dot-prefixed and double-dot profile names while allowing single interior dots (#1517)', () => {
+    for (const bad of ['.', '..', '.hidden', 'a..b']) {
+      expect(() => assertProfileName(bad)).toThrow(/invalid LLM profile name/);
+    }
+    expect(() => assertProfileName('v1.2_local-1')).not.toThrow();
+  });
+
+  it('rejects a JSON null profile with a structured error instead of TypeError (#1608)', async () => {
+    await withTempLlmState(async (dir) => {
+      const profilesDir = path.join(dir, 'config', 'profiles');
+      await fsp.mkdir(profilesDir, { recursive: true });
+      await fsp.writeFile(path.join(profilesDir, 'null-profile.json'), 'null', 'utf-8');
+      await expect(readProfile('null-profile')).rejects.toThrow(
+        'invalid LLM profile: expected a JSON object',
+      );
     });
   });
 });

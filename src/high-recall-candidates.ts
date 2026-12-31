@@ -182,17 +182,19 @@ export function applyHighRecallCandidateFilters(input: HighRecallFilterOptions):
   let filtered = dedupedAndCapped;
   if (queryAnchors.length > 0) {
     const anchoredKeys = anchoredChunkKeys(dedupedAndCapped, queryAnchors, input);
+    let passNeighborExpansionMatches = 0;
     const anchoredOrNeighbor = dedupedAndCapped.filter((candidate) => {
       const key = sourceChunkKey(candidate.metadata);
       if (key === null) return isAnchoredCandidate(candidate, queryAnchors, input);
       if (anchoredKeys.has(key)) return true;
       if (isNeighborOfAnchoredChunk(key, anchoredKeys)) {
-        neighborExpansionMatches += 1;
+        passNeighborExpansionMatches += 1;
         return true;
       }
       return isAnchoredCandidate(candidate, queryAnchors, input);
     });
     if (anchoredOrNeighbor.length >= Math.min(input.k, dedupedAndCapped.length)) {
+      neighborExpansionMatches = passNeighborExpansionMatches;
       const keptIds = new Set(anchoredOrNeighbor.map((candidate) => chunkIdFromMetadata(candidate.metadata)));
       for (const candidate of dedupedAndCapped) {
         if (!keptIds.has(chunkIdFromMetadata(candidate.metadata))) {
@@ -384,7 +386,9 @@ function chunkIndex(metadata: Record<string, unknown>): number | null {
   const raw = metadata.chunkIndex;
   if (typeof raw === 'number' && Number.isSafeInteger(raw)) return raw;
   if (typeof raw === 'string') {
-    const parsed = Number(raw);
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
     if (Number.isSafeInteger(parsed)) return parsed;
   }
   return null;

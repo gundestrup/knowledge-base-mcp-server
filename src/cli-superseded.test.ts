@@ -33,6 +33,8 @@ describe('parseSupersededArgs', () => {
   it('rejects invalid flags', () => {
     expect(() => parseSupersededArgs(['--kb=ops', '--format=yaml'])).toThrow('invalid --format');
     expect(() => parseSupersededArgs(['--kb=ops', '--k=0'])).toThrow('invalid --k');
+    expect(() => parseSupersededArgs(['--kb=ops', '--k=1e308'])).toThrow('invalid --k');
+    expect(() => parseSupersededArgs(['--kb=ops', '--k=9007199254740992'])).toThrow('invalid --k');
     expect(() => parseSupersededArgs(['--kb=ops', '--zzz'])).toThrow('unknown flag');
   });
 });
@@ -145,6 +147,54 @@ describe('supersededCheck', () => {
       expect(clean).toBeDefined();
       expect(clean?.reasons).toEqual([]);
       expect(clean?.suggested_action).toBe('no action suggested');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('rejects rolled-over ISO calendar dates like 2026-02-31 (#1611)', async () => {
+    const { rootDir, cleanup } = await createTestCorpus({
+      prefix: 'kb-superseded-date-',
+      files: {
+        'ops/bad-date.md': [
+          '---',
+          'status: active',
+          'confidence: 0.9',
+          'last_verified_at: 2026-02-31',
+          '---',
+          '# Invalid Date',
+        ].join('\n') + '\n',
+        'ops/bad-date-space.md': [
+          '---',
+          'status: active',
+          'confidence: 0.9',
+          'last_verified_at: "2026-02-31 12:00:00Z"',
+          '---',
+          '# Invalid Date Space',
+        ].join('\n') + '\n',
+        'ops/bad-date-lower-t.md': [
+          '---',
+          'status: active',
+          'confidence: 0.9',
+          'last_verified_at: "2026-02-31t12:00:00Z"',
+          '---',
+          '# Invalid Date Lowercase t',
+        ].join('\n') + '\n',
+      },
+    });
+    try {
+      const report = await supersededCheck({
+        rootDir,
+        kb: 'ops',
+        k: 5,
+        includeClean: true,
+        now: new Date('2026-12-30T00:00:00Z'),
+        semanticSearcher: async () => [],
+      });
+      expect(report.candidates).toHaveLength(3);
+      for (const candidate of report.candidates) {
+        expect(candidate.reasons).not.toContain('stale_last_verified_at');
+      }
     } finally {
       await cleanup();
     }

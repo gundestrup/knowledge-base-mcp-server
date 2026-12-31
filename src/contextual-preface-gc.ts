@@ -105,27 +105,53 @@ export async function planPrefaceGc(options: PrefaceGcOptions = {}): Promise<Pre
       plan.inventory.sidecar_count += 1;
       plan.inventory.total_bytes += size;
       try {
-        const parsed = JSON.parse(await fsp.readFile(file, 'utf-8')) as { source?: unknown; knowledge_base?: unknown };
-        loaded.push({
-          file,
-          size,
-          source: typeof parsed.source === 'string' && parsed.source !== '' ? parsed.source : undefined,
-          kb: typeof parsed.knowledge_base === 'string' && parsed.knowledge_base !== '' ? parsed.knowledge_base : undefined,
-        });
+        const parsed = JSON.parse(await fsp.readFile(file, 'utf-8')) as unknown;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const record = parsed as { source?: unknown; knowledge_base?: unknown };
+          loaded.push({
+            file,
+            size,
+            source: typeof record.source === 'string' && record.source !== '' ? record.source : undefined,
+            kb: typeof record.knowledge_base === 'string' && record.knowledge_base !== '' ? record.knowledge_base : undefined,
+          });
+        } else {
+          loaded.push({ file, size });
+        }
       } catch {
         loaded.push({ file, size });
       }
     }
 
-    const kbNames = new Set(loaded.map((l) => l.kb).filter((k): k is string => k !== undefined));
-    const kbName = kbNames.size === 1 ? [...kbNames][0] : kbDirEntry.name;
-    const kbDirPath = path.join(kbRoot, kbName);
-    if (!(await dirExists(kbDirPath))) {
-      plan.skipped_kbs.push({ kb: kbName, kb_dir: kbDirPath, sidecar_count: loaded.length });
-      continue;
-    }
+    // Check KB directory presence per sidecar entry: when two distinct KB names
+    // collide onto the same slugged directory (e.g. "a b" and "a_b" -> "a_b",
+    // #1517), checking only the slug dir would treat an unmounted KB's sidecars
+    // as orphans. Never infer a missing `knowledge_base` from sibling sidecars
+    // or the lossy slug directory (#1596) — keep legacy/unattributed entries.
+    const kbDirExistsCache = new Map<string, boolean>();
+    const skippedCounts = new Map<string, { kbDirPath: string; count: number }>();
 
     for (const entry of loaded) {
+      if (entry.kb === undefined) {
+        plan.inventory.kept_unknown_count += 1;
+        continue;
+      }
+      const entryKb = entry.kb;
+      const entryKbDirPath = path.join(kbRoot, entryKb);
+      let exists = kbDirExistsCache.get(entryKbDirPath);
+      if (exists === undefined) {
+        exists = await dirExists(entryKbDirPath);
+        kbDirExistsCache.set(entryKbDirPath, exists);
+      }
+      if (!exists) {
+        const prev = skippedCounts.get(entryKb);
+        if (prev === undefined) {
+          skippedCounts.set(entryKb, { kbDirPath: entryKbDirPath, count: 1 });
+        } else {
+          prev.count += 1;
+        }
+        continue;
+      }
+
       if (entry.source === undefined) {
         plan.inventory.kept_unknown_count += 1;
         continue;
@@ -141,6 +167,10 @@ export async function planPrefaceGc(options: PrefaceGcOptions = {}): Promise<Pre
           plan.inventory.kept_unknown_count += 1;
         }
       }
+    }
+
+    for (const [kb, info] of [...skippedCounts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      plan.skipped_kbs.push({ kb, kb_dir: info.kbDirPath, sidecar_count: info.count });
     }
   }
   return plan;

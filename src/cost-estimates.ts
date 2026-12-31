@@ -38,8 +38,9 @@ export interface CostBreakdown {
  */
 export function usdPerMillionTokens(provider: EmbeddingProvider, modelName: string): number {
   if (provider === 'openai') {
-    if (modelName.includes('large')) return COSTS.openai['text-embedding-3-large'];
-    if (modelName.includes('ada')) return COSTS.openai['text-embedding-ada-002'];
+    const normalized = modelName.toLowerCase();
+    if (normalized.includes('large')) return COSTS.openai['text-embedding-3-large'];
+    if (normalized.includes('ada')) return COSTS.openai['text-embedding-ada-002'];
     return COSTS.openai.default;
   }
   return 0;
@@ -101,8 +102,8 @@ function isLocalHostname(host: string): boolean {
     }
     const mappedDotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(v6);
     if (mappedDotted) return isPrivateIpv4(mappedDotted[1]);
-    if (/^f[cd][0-9a-f]{0,2}:/.test(v6)) return true; // fc00::/7 unique-local
-    if (/^fe[89ab][0-9a-f]?:/.test(v6)) return true;  // fe80::/10 link-local
+    if (/^f[cd][0-9a-f]{2}:/.test(v6)) return true; // fc00::/7 unique-local
+    if (/^fe[89ab][0-9a-f]:/.test(v6)) return true;  // fe80::/10 link-local
   }
   return false;
 }

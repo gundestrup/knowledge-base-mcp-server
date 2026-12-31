@@ -118,8 +118,12 @@ export async function runCapture(rest: string[]): Promise<number> {
       KNOWLEDGE_BASES_ROOT_DIR,
       parsed.kb!,
       parsed.append!,
-      { mustExist: false },
+      { mustExist: true },
     );
+    const stat = await fsp.stat(documentPath);
+    if (!stat.isFile()) {
+      throw new Error(`append target is not a file: ${JSON.stringify(parsed.append!)}`);
+    }
     await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
       surface: 'cli',
       operation: 'append',
@@ -294,7 +298,7 @@ function parseCaptureArgs(rest: string[]): CaptureArgs {
     if (raw.startsWith('--max-bytes=')) {
       const valueStr = raw.slice('--max-bytes='.length);
       const n = Number(valueStr);
-      if (!Number.isInteger(n) || n <= 0) {
+      if (!Number.isSafeInteger(n) || n <= 0) {
         throw new Error(`invalid --max-bytes: ${JSON.stringify(valueStr)}`);
       }
       out.maxBytes = n;
@@ -349,15 +353,35 @@ async function runCommand(command: string[], maxBytes: number): Promise<CommandR
     });
     child.on('error', reject);
     child.on('close', (code) => {
-      const stdout = Buffer.concat(chunks).toString('utf-8');
+      const rawBuf = Buffer.concat(chunks);
+      const outBuf = truncated ? trimIncompleteUtf8Tail(rawBuf) : rawBuf;
+      const stdout = outBuf.toString('utf-8');
       resolve({
         stdout,
         truncated,
-        bytesElided: truncated ? Math.max(0, totalBytes - captured) : 0,
+        bytesElided: truncated ? Math.max(0, totalBytes - outBuf.length) : 0,
         exitCode: code ?? 1,
       });
     });
   });
+}
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let contCount = 0;
+  while (i >= 0 && (buf[i] & 0b1100_0000) === 0b1000_0000 && contCount < 3) {
+    i--;
+    contCount++;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i];
+  let expectedLen = 1;
+  if ((lead & 0b1110_0000) === 0b1100_0000) expectedLen = 2;
+  else if ((lead & 0b1111_0000) === 0b1110_0000) expectedLen = 3;
+  else if ((lead & 0b1111_1000) === 0b1111_0000) expectedLen = 4;
+  else return buf;
+  return buf.length - i < expectedLen ? buf.subarray(0, i) : buf;
 }
 
 interface BlockOptions {

@@ -89,6 +89,14 @@ describe('model-storage-layout: isRegisteredModel', () => {
     expect(await isRegisteredModel(REGISTERED_ID)).toBe(false);
   });
 
+  it('returns false and readStoredModelName returns null when model_name.txt is empty or whitespace-only (#1568)', async () => {
+    jest.resetModules();
+    const { isRegisteredModel, readStoredModelName } = await import('./model-storage-layout.js');
+    await seedRegistered(faissDir, REGISTERED_ID, '   \n\t  ');
+    expect(await readStoredModelName(REGISTERED_ID)).toBeNull();
+    expect(await isRegisteredModel(REGISTERED_ID)).toBe(false);
+  });
+
   it('returns false when .adding sentinel is present (mid-add)', async () => {
     jest.resetModules();
     const { isRegisteredModel } = await import('./model-storage-layout.js');
@@ -102,6 +110,23 @@ describe('model-storage-layout: isRegisteredModel', () => {
     const { isRegisteredModel } = await import('./model-storage-layout.js');
     await seedRegistered(faissDir);
     expect(await isRegisteredModel(REGISTERED_ID)).toBe(true);
+  });
+
+  it('returns false on ENOTDIR when models root is a file (#1544)', async () => {
+    jest.resetModules();
+    const { isRegisteredModel } = await import('./model-storage-layout.js');
+    await fsp.writeFile(path.join(faissDir, 'models'), 'not-a-directory');
+    expect(await isRegisteredModel(REGISTERED_ID)).toBe(false);
+  });
+
+  it('rethrows non-ENOENT/ENOTDIR stat errors such as ELOOP (#1544)', async () => {
+    jest.resetModules();
+    const { isRegisteredModel } = await import('./model-storage-layout.js');
+    const modelsDir = path.join(faissDir, 'models');
+    const modelPath = path.join(modelsDir, REGISTERED_ID);
+    await fsp.mkdir(modelsDir, { recursive: true });
+    await fsp.symlink(modelPath, modelPath);
+    await expect(isRegisteredModel(REGISTERED_ID)).rejects.toMatchObject({ code: 'ELOOP' });
   });
 });
 
@@ -256,5 +281,61 @@ describe('model-storage-layout: resolveFaissIndexBinaryPath (HNSW-aware, #1351)'
     await fsp.writeFile(path.join(versionDir, 'faiss.index'), 'faiss-bytes');
     const expected = path.join(await fsp.realpath(versionDir), 'faiss.index');
     await expect(resolveFaissIndexBinaryPath(REGISTERED_ID)).resolves.toBe(expected);
+  });
+
+  it('rejects partial same-id directory and serializes concurrent registerFirstModelIfPristine calls (#1512)', async () => {
+    jest.resetModules();
+    const { registerFirstModelIfPristine, modelsRoot } = await import('./model-storage-layout.js');
+
+    // Case 1: incomplete directory with the same modelId (no model_name.txt or .adding) is non-pristine.
+    await fsp.mkdir(path.join(modelsRoot(), 'ollama__model-a'), { recursive: true });
+    await expect(registerFirstModelIfPristine('ollama__model-a', 'model-a')).resolves.toBe(false);
+    await expect(
+      fsp.stat(path.join(modelsRoot(), 'ollama__model-a', 'model_name.txt')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Case 2: concurrent pristine registrations serialize under the root write lock.
+    await fsp.rm(faissDir, { recursive: true, force: true });
+    const [resA, resB] = await Promise.all([
+      registerFirstModelIfPristine('ollama__model-a', 'model-a'),
+      registerFirstModelIfPristine('ollama__model-b', 'model-b'),
+    ]);
+    expect([resA, resB].filter(Boolean)).toHaveLength(1);
+    const dirs = (await fsp.readdir(modelsRoot())).filter((d) => d.startsWith('ollama__'));
+    expect(dirs).toHaveLength(1);
+  });
+
+  it('ignores ENOTDIR in readStoredIndexType and resolves absolute in-dir index symlinks in readModelIndexStorage (#1610)', async () => {
+    jest.resetModules();
+    const {
+      modelsRoot,
+      readModelIndexStorage,
+      readStoredIndexType,
+    } = await import('./model-storage-layout.js');
+
+    const fileModelId = 'ollama__file-not-dir';
+    await fsp.mkdir(modelsRoot(), { recursive: true });
+    await fsp.writeFile(path.join(modelsRoot(), fileModelId), 'not a dir', 'utf-8');
+    await expect(readStoredIndexType(fileModelId)).resolves.toBe('flat');
+
+    const absModelId = 'ollama__abs-symlink';
+    const absModelDir = path.join(modelsRoot(), absModelId);
+    const v1Dir = path.join(absModelDir, 'index.v1');
+    await fsp.mkdir(v1Dir, { recursive: true });
+    await fsp.writeFile(path.join(v1Dir, 'faiss.index'), 'abc', 'utf-8');
+    await fsp.symlink(v1Dir, path.join(absModelDir, 'index'), 'dir');
+
+    const storage = await readModelIndexStorage(absModelId);
+    expect(storage.active_version).toBe('index.v1');
+    expect(storage.versions).toEqual([{ version: 'index.v1', bytes: 3, active: true }]);
+
+    // Absolute symlink escaping the model directory must not be treated as active.
+    const outsideDir = path.join(faissDir, 'index.v9');
+    await fsp.mkdir(outsideDir, { recursive: true });
+    await fsp.rm(path.join(absModelDir, 'index'));
+    await fsp.symlink(outsideDir, path.join(absModelDir, 'index'), 'dir');
+    const escapedStorage = await readModelIndexStorage(absModelId);
+    expect(escapedStorage.active_version).toBeNull();
+    expect(escapedStorage.versions).toEqual([{ version: 'index.v1', bytes: 3, active: false }]);
   });
 });

@@ -11,6 +11,7 @@ import {
   repairIndexPointer,
   saveFaissStoreAtomic,
   saveHnswIndexAtomic,
+  verifyIndexVersionIntegrity,
 } from './faiss-store-layout.js';
 import { FaissStore } from '@langchain/community/vectorstores/faiss';
 import { HnswIndexAdapter } from './hnsw-index-adapter.js';
@@ -153,6 +154,37 @@ describe('HNSW versioned layout', () => {
     expect(loaded).toBeNull();
     // Issue #1179 — refusing the version must not delete the shared pointer.
     expect(await fsp.readlink(path.join(modelDir, 'index'))).toBe('index.v0');
+  });
+
+  it('replaces a stale tmpLink left behind before symlink swap in FAISS and HNSW atomic saves (#1568)', async () => {
+    const embeddings = {
+      embedDocuments: async (texts: string[]) => texts.map((_, i) => [i, 1]),
+      embedQuery: async () => [0, 1],
+    };
+
+    const faissDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-stale-tmp-faiss-'));
+    const hnswDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-stale-tmp-hnsw-'));
+    try {
+      const staleFaissTmp = path.join(faissDir, `.index.tmp.${process.pid}.7`);
+      await fsp.symlink('index.stale', staleFaissTmp);
+      const store = await FaissStore.fromTexts(['alpha'], [{}], embeddings);
+      await saveFaissStoreAtomic({ store, modelDir: faissDir, modelId: 'model', swapCounter: 7, indexType: 'flat' });
+      expect(await fsp.readlink(path.join(faissDir, 'index'))).toBe('index.v0');
+      await expect(fsp.lstat(staleFaissTmp)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const staleHnswTmp = path.join(hnswDir, `.index.tmp.${process.pid}.9`);
+      await fsp.symlink('index.stale', staleHnswTmp);
+      const adapter = await HnswIndexAdapter.fromEmbeddedDocuments({
+        documents: [{ pageContent: 'alpha', metadata: {} } as never],
+        vectors: [[0, 1]],
+      }, hnswConfig);
+      await saveHnswIndexAtomic({ adapter, modelDir: hnswDir, modelId: 'model', swapCounter: 9, config: hnswConfig });
+      expect(await fsp.readlink(path.join(hnswDir, 'index'))).toBe('index.v0');
+      await expect(fsp.lstat(staleHnswTmp)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await fsp.rm(faissDir, { recursive: true, force: true });
+      await fsp.rm(hnswDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -407,5 +439,29 @@ describe('loaders keep the active index pointer (#1179)', () => {
     expect(await pointer(modelDir)).toBe('index.v6');
     expect(await fsp.readFile(path.join(modelDir, 'index.v0', 'marker'), 'utf-8')).toBe('v0');
     expect(await fsp.readFile(path.join(modelDir, 'index.v5', 'marker'), 'utf-8')).toBe('v5');
+  });
+
+  it('returns false instead of throwing when integrity.json has null or non-object files (#1610)', async () => {
+    const modelDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'kb-1610-manifest-'));
+    try {
+      for (const [idx, raw] of [
+        JSON.stringify({ schema_version: 'kb.index-integrity.v1', files: null }),
+        JSON.stringify({ schema_version: 'kb.index-integrity.v1', files: [] }),
+        JSON.stringify({ schema_version: 'kb.index-integrity.v1', files: 'bad' }),
+        'null',
+        '[]',
+      ].entries()) {
+        const versionDir = path.join(modelDir, `index.v${idx}`);
+        await fsp.mkdir(versionDir, { recursive: true });
+        await fsp.writeFile(path.join(versionDir, 'integrity.json'), raw, 'utf-8');
+        await expect(verifyIndexVersionIntegrity(versionDir)).resolves.toBe(false);
+      }
+      await expect(repairIndexPointer(modelDir)).resolves.toMatchObject({
+        status: 'no_verified_version',
+        target: null,
+      });
+    } finally {
+      await fsp.rm(modelDir, { recursive: true, force: true });
+    }
   });
 });

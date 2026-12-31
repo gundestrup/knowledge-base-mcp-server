@@ -114,9 +114,28 @@ export function daemonUrlFromEnv(env: NodeJS.ProcessEnv = process.env): URL {
   return daemonEndpointFromEnv(env).url;
 }
 
+export function joinDaemonUrl(baseUrl: URL, suffix: string): URL {
+  const url = new URL(baseUrl.href);
+  const normalizedSuffix = suffix.replace(/^\/+/, '');
+  url.pathname = url.protocol === 'unix:'
+    ? `/${normalizedSuffix}`
+    : `${url.pathname.replace(/\/+$/, '')}/${normalizedSuffix}`;
+  url.search = '';
+  url.hash = '';
+  return url;
+}
+
 export function daemonEndpointFromEnv(env: NodeJS.ProcessEnv = process.env): DaemonEndpoint {
   if (env.KB_DAEMON_URL !== undefined && env.KB_DAEMON_URL.trim() !== '') {
-    return { url: new URL(env.KB_DAEMON_URL) };
+    const url = new URL(env.KB_DAEMON_URL);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new DaemonProtocolError(
+        url.protocol === 'unix:'
+          ? 'unsupported KB_DAEMON_URL protocol "unix:"; use KB_DAEMON_SOCKET for Unix-domain sockets'
+          : `unsupported KB_DAEMON_URL protocol ${JSON.stringify(url.protocol)}; expected http: or https:`,
+      );
+    }
+    return { url };
   }
   const socketPath = daemonSocketPathFromEnv(env);
   if (socketPath !== null) {
@@ -154,7 +173,7 @@ export async function runDaemonCommand(
   options: DaemonClientOptions = {},
 ): Promise<DaemonRunResult> {
   const baseEndpoint = daemonEndpointFromEnv(options.env);
-  const endpoint = new URL('/v1/run', baseEndpoint.url);
+  const endpoint = joinDaemonUrl(baseEndpoint.url, '/v1/run');
   const fetchImpl = options.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), daemonRequestTimeoutMs(options));
@@ -170,7 +189,7 @@ export async function runDaemonCommand(
       const text = await response.text().catch(() => '');
       throw new DaemonProtocolError(`daemon returned HTTP ${response.status}${text ? `: ${text}` : ''}`);
     }
-    const payload = await response.json();
+    const payload = await parseDaemonJsonResponse(response, '/v1/run');
     return parseDaemonRunResult(payload);
   } catch (err) {
     rethrowDaemonFetchError(err, baseEndpoint.url.href);
@@ -189,7 +208,7 @@ export async function fetchDaemonHealth(
   options: DaemonClientOptions = {},
 ): Promise<DaemonHealth> {
   const baseEndpoint = daemonEndpointFromEnv(options.env);
-  const endpoint = new URL('/health', baseEndpoint.url);
+  const endpoint = joinDaemonUrl(baseEndpoint.url, '/health');
   const fetchImpl = options.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), daemonHealthTimeoutMs(options));
@@ -203,7 +222,7 @@ export async function fetchDaemonHealth(
       const text = await response.text().catch(() => '');
       throw new DaemonProtocolError(`daemon returned HTTP ${response.status}${text ? `: ${text}` : ''}`);
     }
-    return parseDaemonHealth(await response.json());
+    return parseDaemonHealth(await parseDaemonJsonResponse(response, '/health'));
   } catch (err) {
     rethrowDaemonFetchError(err, baseEndpoint.url.href);
   } finally {
@@ -375,6 +394,22 @@ function rethrowDaemonFetchError(err: unknown, endpointHref: string): never {
     throw new DaemonUnavailableError(`kb daemon is not reachable at ${endpointHref}`, { cause: err });
   }
   throw err;
+}
+
+async function parseDaemonJsonResponse(
+  response: DaemonResponse,
+  context: string,
+): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (err) {
+    // Check `err.name` as well as `instanceof` because fetch/Response bodies
+    // created outside the current VM realm (e.g. Jest) throw host SyntaxError.
+    if (err instanceof SyntaxError || (err as Error | undefined)?.name === 'SyntaxError') {
+      throw new DaemonProtocolError(`daemon ${context} returned invalid JSON: ${(err as Error).message}`);
+    }
+    throw err;
+  }
 }
 
 function parseDaemonRunResult(payload: unknown): DaemonRunResult {

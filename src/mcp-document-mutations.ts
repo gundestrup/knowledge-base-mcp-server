@@ -19,7 +19,8 @@ import { assertKbWritePolicyAllowsMutation } from './kb-write-policy.js';
 import { logger } from './logger.js';
 import { WriteLockContentionError, withWriteLock } from './write-lock.js';
 import { attachWriteLockHolder } from './write-lock-holder.js';
-import { writeFileAtomicDurable } from './file-utils.js';
+import { createFileAtomically } from './file-mutation.js';
+import { syncDirectoryBestEffort, writeFileAtomicDurable } from './file-utils.js';
 import { deadSourceGuard } from './deleted-sources.js';
 import type { MutationIndexStatus } from './retrieve-refresh.js';
 import type { WriteLockHolderInfo } from './errors.js';
@@ -136,7 +137,10 @@ function documentWriteLockPaths(canonicalDocumentPath: string): {
   };
 }
 
-async function withDocumentWriteLock<T>(documentPath: string, action: () => Promise<T>): Promise<T> {
+async function withDocumentWriteLock<T>(
+  documentPath: string,
+  action: (lockedCanonicalPath: string) => Promise<T>,
+): Promise<T> {
   const canonicalDocumentPath = await canonicalDocumentPathForLock(documentPath);
   const { lockTargetPath, lockfilePath } = documentWriteLockPaths(canonicalDocumentPath);
   const lockRoot = path.dirname(lockTargetPath);
@@ -156,7 +160,7 @@ async function withDocumentWriteLock<T>(documentPath: string, action: () => Prom
     );
   }
   try {
-    return await action();
+    return await action(canonicalDocumentPath);
   } finally {
     await release().catch(() => {});
   }
@@ -322,6 +326,172 @@ function isDirectoryPathError(error: unknown): boolean {
   return code === 'EISDIR' || code === 'ERR_FS_EISDIR';
 }
 
+function isEexistError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST';
+}
+
+interface CreateFallbackResult {
+  targetPath: string;
+  snapshot: AddDocumentSnapshot;
+  fingerprint: WrittenFileFingerprint | null;
+}
+
+type ReplaceExistingResult =
+  | { kind: 'missing' }
+  | { kind: 'outside_or_non_file' }
+  | ({ kind: 'replaced' } & CreateFallbackResult);
+
+async function replaceExistingFileWithSnapshot(
+  kbDir: string,
+  documentPath: string,
+  content: string,
+  lockedCanonicalPath: string,
+  options: { captureSnapshot?: boolean } = {},
+): Promise<ReplaceExistingResult> {
+  const captureSnapshot = options.captureSnapshot ?? true;
+  const kbReal = await fsp.realpath(kbDir);
+  const kbPrefix = kbReal.endsWith(path.sep) ? kbReal : `${kbReal}${path.sep}`;
+  let target: string;
+  try {
+    target = await fsp.realpath(documentPath);
+  } catch (err: unknown) {
+    if (isMissingPathError(err)) return { kind: 'missing' };
+    throw err;
+  }
+  if (!target.startsWith(kbPrefix)) {
+    return { kind: 'outside_or_non_file' };
+  }
+
+  const replaceUnderTargetLock = async (): Promise<ReplaceExistingResult> => {
+    let currentTarget: string;
+    let stat: Awaited<ReturnType<typeof fsp.stat>>;
+    let previousContent: Buffer | undefined;
+    try {
+      currentTarget = await fsp.realpath(documentPath);
+      if (currentTarget !== target || !currentTarget.startsWith(kbPrefix)) {
+        return { kind: 'outside_or_non_file' };
+      }
+      await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
+        surface: 'mcp',
+        operation: 'rewrite',
+      });
+      stat = await fsp.stat(target);
+      if (!stat.isFile()) {
+        return { kind: 'outside_or_non_file' };
+      }
+      if (captureSnapshot) {
+        previousContent = await fsp.readFile(target);
+      }
+    } catch (statError: unknown) {
+      if (isMissingPathError(statError)) return { kind: 'missing' };
+      throw statError;
+    }
+    await writeFileAtomicDurable(target, content, { encoding: 'utf-8', mode: stat.mode });
+    if (target !== documentPath) deadSourceGuard.invalidate(target);
+    await syncDirectoryBestEffort(path.dirname(documentPath));
+    return {
+      kind: 'replaced',
+      targetPath: target,
+      snapshot: {
+        existed: true,
+        ...(previousContent === undefined ? {} : { content: previousContent }),
+        mode: stat.mode,
+      },
+      fingerprint: await fingerprintWrittenFile(target),
+    };
+  };
+
+  // Serialize against writers targeting the resolved symlink target directly
+  // (e.g. `other.md`) without self-deadlocking when we already hold it.
+  const targetCanonical = await canonicalDocumentPathForLock(target);
+  if (targetCanonical === lockedCanonicalPath) {
+    return replaceUnderTargetLock();
+  }
+  return withDocumentWriteLock(target, replaceUnderTargetLock);
+}
+
+async function resolveExistingParentAnchor(
+  parentDir: string,
+): Promise<{ real: string; missingSegments: string[] }> {
+  const missingSegments: string[] = [];
+  let candidate = parentDir;
+  while (true) {
+    try {
+      return { real: await fsp.realpath(candidate), missingSegments };
+    } catch (error: unknown) {
+      if (!isMissingPathError(error)) throw error;
+      const parent = path.dirname(candidate);
+      if (parent === candidate) throw error;
+      missingSegments.unshift(path.basename(candidate));
+      candidate = parent;
+    }
+  }
+}
+
+async function resolveSafeCreateDocumentPath(
+  kbDir: string,
+  documentPath: string,
+  initialAnchor: { real: string; missingSegments: string[] },
+  displayPath: string,
+): Promise<string> {
+  const kbReal = await fsp.realpath(kbDir);
+  const kbPrefix = kbReal.endsWith(path.sep) ? kbReal : `${kbReal}${path.sep}`;
+  const currentAnchor = await resolveExistingParentAnchor(path.dirname(documentPath));
+  const insideKb = currentAnchor.real === kbReal || currentAnchor.real.startsWith(kbPrefix);
+  const movedSameDepth =
+    currentAnchor.missingSegments.length === initialAnchor.missingSegments.length &&
+    currentAnchor.real !== initialAnchor.real;
+  if (!insideKb || movedSameDepth) {
+    throw new KBError(
+      'PERMISSION_DENIED',
+      `Document path resolves outside the knowledge base or moved while waiting for lock: ${JSON.stringify(displayPath)}`,
+    );
+  }
+  return path.join(currentAnchor.real, ...currentAnchor.missingSegments, path.basename(documentPath));
+}
+
+async function writeDocumentCreateNoOverwrite(
+  kbDir: string,
+  documentPath: string,
+  content: string,
+  lockedCanonicalPath: string,
+): Promise<CreateFallbackResult | null> {
+  try {
+    await createFileAtomically(documentPath, content, {
+      kbDir,
+      surface: 'mcp',
+      operation: 'create',
+    });
+    await syncDirectoryBestEffort(path.dirname(documentPath));
+    return null;
+  } catch (error: unknown) {
+    if (!isEexistError(error)) throw error;
+    await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
+      surface: 'mcp',
+      operation: 'rewrite',
+    });
+    // A non-locking writer may have created the target between our existence
+    // check and hard-link. When rewrite is allowed, snapshot the resolved
+    // regular file under its own write lock before replacing it atomically so
+    // locked-path rollback restores the concurrent write instead of deleting it
+    // (or overwriting a concurrently modified symlink target).
+    const replaced = await replaceExistingFileWithSnapshot(
+      kbDir,
+      documentPath,
+      content,
+      lockedCanonicalPath,
+    );
+    if (replaced.kind !== 'replaced') {
+      throw error;
+    }
+    return {
+      targetPath: replaced.targetPath,
+      snapshot: replaced.snapshot,
+      fingerprint: replaced.fingerprint,
+    };
+  }
+}
+
 function isTopLevelIndexLedgerCollision(relativePath: string): boolean {
   if (path.dirname(relativePath) !== '.') {
     return false;
@@ -333,25 +503,6 @@ function isTopLevelIndexLedgerCollision(relativePath: string): boolean {
     }
   }
   return false;
-}
-
-async function snapshotDocumentForRollback(documentPath: string): Promise<AddDocumentSnapshot> {
-  try {
-    const [stat, content] = await Promise.all([
-      fsp.stat(documentPath),
-      fsp.readFile(documentPath),
-    ]);
-    return {
-      existed: true,
-      content,
-      mode: stat.mode,
-    };
-  } catch (error: unknown) {
-    if (isMissingPathError(error)) {
-      return { existed: false };
-    }
-    throw error;
-  }
 }
 
 async function collectExistingAncestorDirs(parentDir: string, stopDir: string): Promise<Set<string>> {
@@ -530,6 +681,22 @@ export async function handleAddDocument(
 
       // Everything before the filesystem write: path resolution and the write
       // policy boundary. Identical on the locked and the lock-free path.
+      const checkWritePolicyAtTarget = async (kbDir: string): Promise<'create' | 'rewrite'> => {
+        let documentExists = false;
+        try {
+          await fsp.access(documentPath);
+          documentExists = true;
+        } catch (accessErr: unknown) {
+          if (!isMissingPathError(accessErr)) throw accessErr;
+        }
+        const operation: 'create' | 'rewrite' = documentExists ? 'rewrite' : 'create';
+        await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
+          surface: 'mcp',
+          operation,
+        });
+        return operation;
+      };
+
       const prepareWrite = async (): Promise<{ kbDir: string }> => {
         documentPath = await resolveKbPath(
           knowledgeBasesRootDir,
@@ -544,34 +711,86 @@ export async function handleAddDocument(
           knowledgeBasesRootDir,
           args.knowledge_base_name,
         );
-        let documentExists = false;
-        try {
-          await fsp.access(documentPath);
-          documentExists = true;
-        } catch (accessErr: unknown) {
-          if (!isMissingPathError(accessErr)) throw accessErr;
-        }
-        await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
-          surface: 'mcp',
-          operation: documentExists ? 'rewrite' : 'create',
-        });
+        await checkWritePolicyAtTarget(kbDir);
         return { kbDir };
       };
 
       const writeAndIndexUnderLock = async (): Promise<void> => {
         const { kbDir } = await prepareWrite();
+        const initialParentAnchor = await resolveExistingParentAnchor(path.dirname(documentPath));
         const writtenHash = crypto.createHash('sha256').update(args.content, 'utf-8').digest('hex');
-        const written = await withDocumentWriteLock(documentPath, async () => {
-          const existingDirs = await collectExistingAncestorDirs(path.dirname(documentPath), kbDir);
-          const snapshot = await snapshotDocumentForRollback(documentPath);
+        const written = await withDocumentWriteLock(documentPath, async (lockedCanonicalPath) => {
+          // Re-check existence and write policy under the document lock so a
+          // policy flip while waiting cannot bypass the preflight check.
+          await checkWritePolicyAtTarget(kbDir);
+          let existingDirs = await collectExistingAncestorDirs(path.dirname(documentPath), kbDir);
+          let rollbackKbDir = kbDir;
           await documentMutationTestHooks.afterAddDocumentSnapshot?.();
-          await fsp.mkdir(path.dirname(documentPath), { recursive: true });
-          await fsp.writeFile(documentPath, args.content, 'utf-8');
+          let operation = await checkWritePolicyAtTarget(kbDir);
+          let rollbackPath = documentPath;
+          let snapshot: AddDocumentSnapshot = { existed: false };
+          let fingerprint: WrittenFileFingerprint | null = null;
+          if (operation === 'rewrite') {
+            // Snapshot right before atomic replacement under the resolved target
+            // lock so a file created or updated by a non-locking writer after
+            // preflight is restored instead of unlinked (or reverted stale).
+            const replaced = await replaceExistingFileWithSnapshot(
+              kbDir,
+              documentPath,
+              args.content,
+              lockedCanonicalPath,
+            );
+            if (replaced.kind === 'replaced') {
+              rollbackPath = replaced.targetPath;
+              snapshot = replaced.snapshot;
+              fingerprint = replaced.fingerprint;
+            } else if (replaced.kind === 'outside_or_non_file') {
+              throw new KBError(
+                'PERMISSION_DENIED',
+                `Document path resolves outside the knowledge base or is not a regular file: ${JSON.stringify(args.path)}`,
+              );
+            } else {
+              // Target disappeared between checkWritePolicyAtTarget and realpath;
+              // re-check create policy and take the no-overwrite create path.
+              await assertKbWritePolicyAllowsMutation(kbDir, documentPath, {
+                surface: 'mcp',
+                operation: 'create',
+              });
+              operation = 'create';
+            }
+          }
+          if (operation === 'create') {
+            const safeCreatePath = await resolveSafeCreateDocumentPath(
+              kbDir,
+              documentPath,
+              initialParentAnchor,
+              args.path,
+            );
+            const kbReal = await fsp.realpath(kbDir);
+            existingDirs = await collectExistingAncestorDirs(path.dirname(safeCreatePath), kbReal);
+            rollbackKbDir = kbReal;
+            rollbackPath = safeCreatePath;
+            const fallback = await writeDocumentCreateNoOverwrite(
+              kbDir,
+              safeCreatePath,
+              args.content,
+              lockedCanonicalPath,
+            );
+            if (fallback !== null) {
+              rollbackPath = fallback.targetPath;
+              snapshot = fallback.snapshot;
+              fingerprint = fallback.fingerprint;
+            } else {
+              fingerprint = await fingerprintWrittenFile(rollbackPath);
+            }
+          }
           deadSourceGuard.invalidate(documentPath);
           return {
             existingDirs,
+            rollbackKbDir,
+            rollbackPath,
             snapshot,
-            fingerprint: await fingerprintWrittenFile(documentPath),
+            fingerprint,
           };
         });
         try {
@@ -581,17 +800,19 @@ export async function handleAddDocument(
           const originalError = toError(error);
           // A lock-free add or delete (RFC 022) may have replaced or removed this
           // file while we embedded. Undo only our own write: never overwrite or
-          // resurrect a change that was accepted after it.
-          const fileRollback = await withDocumentWriteLock(documentPath, async () => {
-            const unchanged = (await sha256OfFileOrNull(documentPath)) === writtenHash &&
+          // resurrect a change that was accepted after it. Lock the resolved
+          // rollback path directly so symlink-fallback restores serialize with
+          // writers modifying the target (e.g. `other.md`).
+          const fileRollback = await withDocumentWriteLock(written.rollbackPath, async () => {
+            const unchanged = (await sha256OfFileOrNull(written.rollbackPath)) === writtenHash &&
               sameWrittenFileFingerprint(
                 written.fingerprint,
-                await fingerprintWrittenFile(documentPath),
+                await fingerprintWrittenFile(written.rollbackPath),
               );
             if (!unchanged) return leftModifiedFileRollback();
             return rollbackAddDocumentWrite({
-              documentPath,
-              kbDir,
+              documentPath: written.rollbackPath,
+              kbDir: written.rollbackKbDir,
               snapshot: written.snapshot,
               existingDirs: written.existingDirs,
             });
@@ -608,23 +829,43 @@ export async function handleAddDocument(
       // hash sidecar still holds the old hash (or none), so the next walk of
       // this file re-embeds it. No rollback: the accepted write is never undone.
       const writeWithoutLock = async (): Promise<void> => {
-        await prepareWrite();
-        await withDocumentWriteLock(documentPath, async () => {
+        const { kbDir } = await prepareWrite();
+        const initialParentAnchor = await resolveExistingParentAnchor(path.dirname(documentPath));
+        await withDocumentWriteLock(documentPath, async (lockedCanonicalPath) => {
           // Like the locked fsp.writeFile, write THROUGH an in-KB symlink instead of
           // replacing the link: resolveKbPath already proved its target is inside
-          // the KB (and refuses dangling links).
-          let target = documentPath;
-          let mode: number | undefined;
-          try {
-            target = await fsp.realpath(documentPath);
-            mode = (await fsp.stat(target)).mode;
-          } catch (statErr: unknown) {
-            if (!isMissingPathError(statErr)) throw statErr;
+          // the KB (and refuses dangling links). Re-verify containment, file type,
+          // and write policy under the document lock (reusing
+          // replaceExistingFileWithSnapshot without reading an unused rollback
+          // snapshot) so a symlink swap while waiting cannot overwrite outside
+          // the KB or non-regular files (#1588).
+          const replaced = await replaceExistingFileWithSnapshot(
+            kbDir,
+            documentPath,
+            args.content,
+            lockedCanonicalPath,
+            { captureSnapshot: false },
+          );
+          if (replaced.kind === 'outside_or_non_file') {
+            throw new KBError(
+              'PERMISSION_DENIED',
+              `Document path resolves outside the knowledge base or is not a regular file: ${JSON.stringify(args.path)}`,
+            );
           }
-          await fsp.mkdir(path.dirname(documentPath), { recursive: true });
-          await writeFileAtomicDurable(target, args.content, { encoding: 'utf-8', mode });
+          if (replaced.kind === 'missing') {
+            const safeCreatePath = await resolveSafeCreateDocumentPath(
+              kbDir,
+              documentPath,
+              initialParentAnchor,
+              args.path,
+            );
+            await assertKbWritePolicyAllowsMutation(kbDir, safeCreatePath, {
+              surface: 'mcp',
+              operation: 'create',
+            });
+            await writeDocumentCreateNoOverwrite(kbDir, safeCreatePath, args.content, lockedCanonicalPath);
+          }
           deadSourceGuard.invalidate(documentPath);
-          if (target !== documentPath) deadSourceGuard.invalidate(target);
         });
         writePerformed = true;
       };
@@ -745,9 +986,45 @@ export async function handleDeleteDocument(
             path.dirname(relativePath),
             path.basename(relativePath),
           );
+        let initialParentReal: string | null = null;
+        try {
+          initialParentReal = await fsp.realpath(path.dirname(documentPath));
+        } catch (parentErr: unknown) {
+          if (!isMissingPathError(parentErr)) throw parentErr;
+        }
         await withDocumentWriteLock(documentPath, async () => {
+          // Re-verify the parent directory still resolves inside kbReal and
+          // matches the pre-lock canonical parent so a parent symlink swap
+          // while waiting on the document lock cannot delete outside the KB
+          // or redirect deletion into another directory (#1589).
+          const kbReal = await fsp.realpath(kbDir);
+          const kbPrefix = kbReal.endsWith(path.sep) ? kbReal : `${kbReal}${path.sep}`;
+          let parentReal: string;
           try {
-            await fsp.rm(documentPath);
+            parentReal = await fsp.realpath(path.dirname(documentPath));
+          } catch (parentErr: unknown) {
+            if (isMissingPathError(parentErr)) {
+              throw new KBError(
+                'VALIDATION',
+                `Document not found in knowledge base "${args.knowledge_base_name}": ${JSON.stringify(args.path)}`,
+              );
+            }
+            throw parentErr;
+          }
+          const parentInsideKb = parentReal === kbReal || parentReal.startsWith(kbPrefix);
+          if (!parentInsideKb || (initialParentReal !== null && parentReal !== initialParentReal)) {
+            throw new KBError(
+              'PERMISSION_DENIED',
+              `Document path resolves outside the knowledge base or moved while waiting for lock: ${JSON.stringify(args.path)}`,
+            );
+          }
+          const safeTargetPath = path.join(parentReal, path.basename(documentPath));
+          await assertKbWritePolicyAllowsMutation(kbDir, safeTargetPath, {
+            surface: 'mcp',
+            operation: 'delete',
+          });
+          try {
+            await fsp.rm(safeTargetPath);
           } catch (rmError: unknown) {
             if (isMissingPathError(rmError)) {
               throw new KBError(
